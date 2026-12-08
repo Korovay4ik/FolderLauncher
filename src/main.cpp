@@ -311,6 +311,7 @@ struct Item
 
     bool pinned = false;
     int pinOrder = 0;
+    unsigned long long uid = 0;
     bool IsFolder() const { return type == L"folder"; }
     bool CanElevate() const { return type == L"app" || type == L"command"; }
 };
@@ -321,6 +322,8 @@ struct Config
     bool startWithWindows = false;
     std::vector<Item> items;
 };
+
+static unsigned long long g_nextUid = 1;
 
 static std::wstring JStr(const json& j, const char* key)
 {
@@ -351,6 +354,7 @@ static Item ParseItem(const json& j)
         for (const auto& child : j["items"])
             it.items.push_back(ParseItem(child));
     }
+    it.uid = g_nextUid++;
     return it;
 }
 
@@ -1106,6 +1110,32 @@ static bool IsInside(Item* folder, Item* target)
         if (IsInside(&c, target)) return true;
     }
     return false;
+}
+
+static void EnsureUids(std::vector<Item>& items)
+{
+    for (auto& it : items)
+    {
+        if (it.uid == 0)
+            it.uid = g_nextUid++;
+        if (it.IsFolder())
+            EnsureUids(it.items);
+    }
+}
+
+static Item* FindByUid(std::vector<Item>& items, unsigned long long uid)
+{
+    for (auto& it : items)
+    {
+        if (it.uid == uid)
+            return &it;
+        if (it.IsFolder())
+        {
+            if (Item* found = FindByUid(it.items, uid))
+                return found;
+        }
+    }
+    return nullptr;
 }
 
 static int DockColumnsForWidth(int widthDip)
@@ -2202,13 +2232,47 @@ static void DeleteItem(Item* item)
 static void MoveItem(Item* item, Item* targetFolder)
 {
     if (!item) return;
+
     auto* source = app.currentFolder ? &app.currentFolder->items : &app.config.items;
-    auto pos = std::find_if(source->begin(), source->end(), [&](const Item& x) { return &x == item; });
+    auto pos = std::find_if(source->begin(), source->end(),
+                            [&](const Item& x) { return &x == item; });
     if (pos == source->end()) return;
-    auto copy = std::move(*pos);
+
+    if (targetFolder)
+    {
+        if (targetFolder == item) return;
+        if (&targetFolder->items == source) return;
+        if (item->IsFolder() && IsInside(item, targetFolder)) return;
+    }
+    else if (source == &app.config.items)
+    {
+        return;
+    }
+
+    // Указатели на элементы вектора могут стать недействительными после
+    // erase/push_back, поэтому запоминаем цели по стабильным uid.
+    EnsureUids(app.config.items);
+    unsigned long long targetId = targetFolder ? targetFolder->uid : 0;
+    unsigned long long currentId = app.currentFolder ? app.currentFolder->uid : 0;
+
+    Item moved = std::move(*pos);
     source->erase(pos);
-    if (targetFolder) targetFolder->items.push_back(std::move(copy));
-    else app.config.items.push_back(std::move(copy));
+
+    if (targetId)
+    {
+        if (Item* target = FindByUid(app.config.items, targetId))
+            target->items.push_back(std::move(moved));
+        else
+            app.config.items.push_back(std::move(moved));
+    }
+    else
+    {
+        app.config.items.push_back(std::move(moved));
+    }
+
+    if (currentId)
+        app.currentFolder = FindByUid(app.config.items, currentId);
+
     SaveConfig(app.config);
     RefreshState();
 }
@@ -4273,11 +4337,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (app.searchMode) return 0;
 
+
         for (size_t i = 0; i < app.tileRects.size() && i < app.visible.size(); ++i)
         {
             RECT& r = app.tileRects[i];
             if (x >= r.left && x < r.right && y >= r.top && y < r.bottom)
             {
+
                 app.pressIndex = (int)i;
                 app.pressPos = POINT{ x, y };
                 app.dragging = false;
@@ -4369,6 +4435,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             {
                 app.dragging = true;
                 app.dragIndex = app.pressIndex;
+
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
             }
 
@@ -4506,6 +4573,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_overlayOpen) return 0;
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
         auto in = [&](RECT r) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; };
+
 
         if (app.pressDockIndex >= 0)
         {
@@ -4666,6 +4734,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_CAPTURECHANGED:
+
         if (app.pressIndex >= 0 || app.pressDockIndex >= 0)
         {
             if (hwnd) KillTimer(hwnd, TIMER_DRAG);
