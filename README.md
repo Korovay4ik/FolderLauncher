@@ -7,6 +7,8 @@
 > A lightweight native Windows launcher (Win32/C++20) with a dark glass UI,
 > folder previews, search, pinned apps and global hotkey.
 
+![FolderLauncher](docs/screenshot.png)
+
 ## Возможности
 
 **Интерфейс**
