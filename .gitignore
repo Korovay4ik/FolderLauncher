@@ -1,0 +1,23 @@
+# Build output
+build/
+dist/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# IDE / editor
+.vs/
+.vscode/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+
+# Logs and temp
+*.log
+*.tmp
+Thumbs.db
+desktop.ini
