@@ -10,6 +10,7 @@
 #include <gdiplus.h>
 #include <wincodec.h>
 #include <bcrypt.h>
+#include <winhttp.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include "json.hpp"
@@ -23,6 +24,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -322,6 +324,7 @@ struct Config
 {
     std::wstring hotkey = L"Alt+Space";
     bool startWithWindows = false;
+    bool autoUpdate = true;
     std::vector<Item> items;
 };
 
@@ -396,6 +399,8 @@ static Config ParseConfig(const std::wstring& text)
         if (cfg.hotkey.empty()) cfg.hotkey = L"Alt+Space";
         if (j.contains("startWithWindows") && j["startWithWindows"].is_boolean())
             cfg.startWithWindows = j["startWithWindows"].get<bool>();
+        if (j.contains("autoUpdate") && j["autoUpdate"].is_boolean())
+            cfg.autoUpdate = j["autoUpdate"].get<bool>();
         if (j.contains("items") && j["items"].is_array())
         {
             for (const auto& x : j["items"])
@@ -443,6 +448,7 @@ static void SaveConfig(const Config& cfg)
     json j;
     j["hotkey"] = Narrow(cfg.hotkey);
     j["startWithWindows"] = cfg.startWithWindows;
+    j["autoUpdate"] = cfg.autoUpdate;
     j["items"] = json::array();
     for (const auto& it : cfg.items)
         j["items"].push_back(SaveItem(it));
@@ -3764,20 +3770,295 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
     return dlg.ok;
 }
 
+// ---------------------------------------------------------------------------
+// Обновления с GitHub
+// ---------------------------------------------------------------------------
+static const wchar_t* kAppVersion = L"1.0.5";
+static const wchar_t* kLatestReleaseApi =
+    L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
+
+struct UpdateInfo
+{
+    std::wstring version;
+    std::wstring url;
+};
+
+enum class UpdateStatus
+{
+    Failed,
+    UpToDate,
+    Available
+};
+
+static bool HttpGet(const std::wstring& url, std::vector<unsigned char>& body)
+{
+    body.clear();
+
+    HINTERNET session = WinHttpOpen(L"FolderLauncher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+
+    WinHttpSetTimeouts(session, 3000, 3000, 5000, 8000);
+
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = (DWORD)-1;
+    parts.dwHostNameLength = (DWORD)-1;
+    parts.dwUrlPathLength = (DWORD)-1;
+    parts.dwExtraInfoLength = (DWORD)-1;
+
+    bool ok = false;
+    HINTERNET conn = nullptr;
+    HINTERNET req = nullptr;
+
+    do
+    {
+        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts))
+            break;
+
+        std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+        if (parts.dwExtraInfoLength > 0)
+            path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+
+        conn = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+        if (!conn) break;
+
+        req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                 parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+        if (!req) break;
+
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(req, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+        WinHttpAddRequestHeaders(req, L"User-Agent: FolderLauncher\r\nAccept: application/json",
+                                 (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+
+        if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+            break;
+        if (!WinHttpReceiveResponse(req, nullptr))
+            break;
+
+        DWORD status = 0, statusSize = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                            WINHTTP_NO_HEADER_INDEX);
+        if (status != 200)
+            break;
+
+        for (;;)
+        {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(req, &available))
+                break;
+            if (available == 0)
+            {
+                ok = true;
+                break;
+            }
+
+            size_t oldSize = body.size();
+            body.resize(oldSize + available);
+            DWORD read = 0;
+            if (!WinHttpReadData(req, body.data() + oldSize, available, &read))
+                break;
+            body.resize(oldSize + read);
+            if (read == 0)
+                break;
+        }
+    } while (false);
+
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+static int CompareVersion(const std::wstring& a, const std::wstring& b)
+{
+    auto parts = [](const std::wstring& text)
+    {
+        std::vector<int> result;
+        size_t i = 0;
+        while (i < text.size())
+        {
+            if (!iswdigit(text[i]))
+            {
+                ++i;
+                continue;
+            }
+            int value = 0;
+            while (i < text.size() && iswdigit(text[i]))
+            {
+                value = value * 10 + (text[i] - L'0');
+                ++i;
+            }
+            result.push_back(value);
+        }
+        return result;
+    };
+
+    std::vector<int> va = parts(a);
+    std::vector<int> vb = parts(b);
+    size_t count = std::max(va.size(), vb.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        int x = i < va.size() ? va[i] : 0;
+        int y = i < vb.size() ? vb[i] : 0;
+        if (x != y)
+            return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+static UpdateStatus CheckForUpdate(UpdateInfo& info)
+{
+    std::vector<unsigned char> body;
+    if (!HttpGet(kLatestReleaseApi, body))
+        return UpdateStatus::Failed;
+
+    json doc;
+    try
+    {
+        doc = json::parse(std::string(body.begin(), body.end()));
+    }
+    catch (...)
+    {
+        return UpdateStatus::Failed;
+    }
+
+    if (doc.value("draft", false) || doc.value("prerelease", false))
+        return UpdateStatus::Failed;
+
+    std::wstring tag = Widen(doc.value("tag_name", std::string()));
+    if (tag.empty())
+        return UpdateStatus::Failed;
+    if (CompareVersion(tag, kAppVersion) <= 0)
+        return UpdateStatus::UpToDate;
+
+    if (!doc.contains("assets") || !doc["assets"].is_array())
+        return UpdateStatus::Failed;
+
+    for (const auto& asset : doc["assets"])
+    {
+        std::string name = asset.value("name", std::string());
+        if (Lower(Widen(name)) != L"folderlauncher.exe")
+            continue;
+
+        std::wstring url = Widen(asset.value("browser_download_url", std::string()));
+        if (url.empty())
+            continue;
+
+        info.version = tag;
+        info.url = url;
+        return UpdateStatus::Available;
+    }
+    return UpdateStatus::Failed;
+}
+
+static std::wstring TempDirectory()
+{
+    wchar_t buffer[MAX_PATH]{};
+    DWORD length = GetTempPathW(MAX_PATH, buffer);
+    return length > 0 ? std::wstring(buffer) : L"C:\\Windows\\Temp";
+}
+
+static std::wstring EscapePowerShell(const std::wstring& text)
+{
+    std::wstring result;
+    for (wchar_t c : text)
+    {
+        if (c == L'\'')
+            result += L"''";
+        else
+            result += c;
+    }
+    return result;
+}
+
+static bool StartSelfUpdate(const UpdateInfo& info)
+{
+    std::vector<unsigned char> data;
+    if (!HttpGet(info.url, data) || data.size() < 200 * 1024)
+        return false;
+
+    std::wstring temp = TempDirectory();
+    std::wstring newExe = Join(temp, L"FolderLauncher-update.exe");
+    FILE* file = _wfopen(newExe.c_str(), L"wb");
+    if (!file) return false;
+    bool written = fwrite(data.data(), 1, data.size(), file) == data.size();
+    fclose(file);
+    if (!written) return false;
+
+    std::wstring exe = ExePath();
+    DWORD pid = GetCurrentProcessId();
+    std::wstring script = Join(temp, L"FolderLauncher-update.ps1");
+
+    std::wstring text;
+    text += L"$ErrorActionPreference = 'SilentlyContinue'\r\n";
+    text += L"$target = Get-Process -Id " + std::to_wstring(pid) +
+            L" -ErrorAction SilentlyContinue\r\n";
+    text += L"while ($target) { Start-Sleep -Milliseconds 300; $target = Get-Process -Id " +
+            std::to_wstring(pid) + L" -ErrorAction SilentlyContinue }\r\n";
+    text += L"for ($i = 0; $i -lt 30; $i++) {\r\n";
+    text += L"  try { Copy-Item -LiteralPath '" + EscapePowerShell(newExe) +
+            L"' -Destination '" + EscapePowerShell(exe) + L"' -Force -ErrorAction Stop; break }\r\n";
+    text += L"  catch { Start-Sleep -Milliseconds 300 }\r\n";
+    text += L"}\r\n";
+    text += L"Start-Process -FilePath '" + EscapePowerShell(exe) + L"'\r\n";
+    text += L"Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n";
+
+    WriteTextFile(script, "\xEF\xBB\xBF" + Narrow(text));
+
+    std::wstring command = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                           script + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &process))
+        return false;
+
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+static void StartAutoUpdateCheck()
+{
+    if (!app.config.autoUpdate)
+        return;
+
+    HWND hwnd = app.hwnd;
+    std::thread([hwnd]()
+    {
+        UpdateInfo info;
+        if (CheckForUpdate(info) == UpdateStatus::Available && StartSelfUpdate(info))
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }).detach();
+}
+
 struct SettingsOverlay : Overlay
 {
     TextEditor hotkey;
     bool autostart = false;
+    bool autoUpdate = true;
     bool hotkeyFocused = true;
     std::wstring error;
+    std::wstring updateStatus;
 
     RECT hotkeyRect{}, checkBoxRect{}, checkRowRect{}, openRect{}, pathRect{};
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
+    RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     float contentX = 0, contentW = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0;
     float importLabelY = 0, importHintY = 0;
+    float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
-    int hintLines = 0, errorLines = 0, importHintLines = 0;
+    int hintLines = 0, errorLines = 0, importHintLines = 0, updateStatusLines = 0;
 
     void Build()
     {
@@ -3795,6 +4076,7 @@ struct SettingsOverlay : Overlay
         hintLines = (int)WrapText(hint, small, contentW).size();
         std::wstring importHint = L"Приложения, закреплённые в меню «Пуск» (раздел «Закреплено»).";
         importHintLines = (int)WrapText(importHint, small, contentW).size();
+        updateStatusLines = updateStatus.empty() ? 0 : (int)WrapText(updateStatus, small, contentW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
         float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
@@ -3806,7 +4088,11 @@ struct SettingsOverlay : Overlay
         importLabelY = checkY + 20 * s + 24 * s;
         float importY = importLabelY + 18 * s + 9 * s;
         importHintY = importY + 38 * s + 7 * s;
-        configLabelY = importHintY + importHintLines * 16 * s + 20 * s;
+        updateLabelY = importHintY + importHintLines * 16 * s + 22 * s;
+        updateCheckY = updateLabelY + 18 * s + 9 * s;
+        updateButtonY = updateCheckY + 22 * s + 8 * s;
+        updateStatusY = updateButtonY + 38 * s + 8 * s;
+        configLabelY = updateStatusY + updateStatusLines * 16 * s + 20 * s;
         pathY = configLabelY + 18 * s + 9 * s;
         errorY = pathY + 34 * s + 14 * s;
         footerY = (errorLines > 0 ? errorY + errorLines * 17 * s + 8 * s : pathY + 34 * s) + 24 * s;
@@ -3827,6 +4113,14 @@ struct SettingsOverlay : Overlay
         checkBoxRect = { (LONG)contentX, (LONG)checkY, (LONG)(contentX + 18 * s), (LONG)(checkY + 18 * s) };
         checkRowRect = { (LONG)contentX, (LONG)(checkY - 2 * s), (LONG)(contentX + contentW),
                          (LONG)(checkY + 20 * s) };
+
+        updateBoxRect = { (LONG)contentX, (LONG)updateCheckY, (LONG)(contentX + 18 * s),
+                          (LONG)(updateCheckY + 18 * s) };
+        updateRowRect = { (LONG)contentX, (LONG)(updateCheckY - 2 * s), (LONG)(contentX + contentW),
+                          (LONG)(updateCheckY + 20 * s) };
+        float checkW = std::max(190 * s, MeasureTextWidth(L"Проверить обновления", btnFont) + 30 * s);
+        checkUpdateRect = { (LONG)contentX, (LONG)updateButtonY, (LONG)(contentX + checkW),
+                            (LONG)(updateButtonY + 38 * s) };
 
         float saveW = std::max(96 * s, MeasureTextWidth(L"Сохранить", btnFont) + 32 * s);
         float cancelW = std::max(84 * s, MeasureTextWidth(L"Отмена", btnFont) + 32 * s);
@@ -3913,6 +4207,40 @@ struct SettingsOverlay : Overlay
                          RectF(contentX, importHintY + i * 16 * s, contentW, 16 * s), Dim());
         }
 
+        DrawText(g, L"Обновления", labelFont,
+                 RectF(contentX, updateLabelY, contentW, 18 * s), TextColor());
+
+        RectF updateBox((REAL)updateBoxRect.left, (REAL)updateBoxRect.top,
+                        (REAL)(updateBoxRect.right - updateBoxRect.left),
+                        (REAL)(updateBoxRect.bottom - updateBoxRect.top));
+        FillRounded(g, updateBox, 5 * s,
+                    autoUpdate ? Color(46, 142, 160, 255) : Color(20, 255, 255, 255));
+        StrokeRounded(g, updateBox, 5 * s,
+                      autoUpdate ? Accent() : Color(51, 255, 255, 255), 1.0f);
+        if (autoUpdate)
+            DrawGlyph(g, L"\uE73E", closeGlyph,
+                      RectF(updateBox.X, updateBox.Y, updateBox.Width, updateBox.Height), Accent());
+
+        DrawText(g, L"Обновляться автоматически", inputFont,
+                 RectF(updateBox.GetRight() + 10 * s, updateCheckY - 2 * s,
+                       contentW - 210 * s, 22 * s), TextColor());
+        DrawText(g, L"Версия " + std::wstring(kAppVersion), smallFont,
+                 RectF(contentX + contentW - 190 * s, updateCheckY, 190 * s, 18 * s),
+                 Dim(), StringAlignmentFar);
+
+        DrawGhostButton(g, RectF((REAL)checkUpdateRect.left, (REAL)checkUpdateRect.top,
+                                 (REAL)(checkUpdateRect.right - checkUpdateRect.left),
+                                 (REAL)(checkUpdateRect.bottom - checkUpdateRect.top)),
+                        L"Проверить обновления", btnFont, hover == 105);
+
+        if (updateStatusLines > 0)
+        {
+            auto lines = WrapText(updateStatus, smallFont, contentW);
+            for (size_t i = 0; i < lines.size(); ++i)
+                DrawText(g, lines[i], smallFont,
+                         RectF(contentX, updateStatusY + i * 16 * s, contentW, 16 * s), Muted());
+        }
+
         DrawText(g, L"Конфигурация", labelFont,
                  RectF(contentX, configLabelY, contentW, 18 * s), TextColor());
 
@@ -3969,6 +4297,7 @@ struct SettingsOverlay : Overlay
         else if (In(cancelRect, x, y)) h = 102;
         else if (In(saveRect, x, y)) h = 103;
         else if (In(importRect, x, y)) h = 104;
+        else if (In(checkUpdateRect, x, y)) h = 105;
         if (h != hover)
         {
             hover = h;
@@ -3986,6 +4315,8 @@ struct SettingsOverlay : Overlay
             return;
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
+        if (In(updateRowRect, x, y)) { autoUpdate = !autoUpdate; Paint(); return; }
+        if (In(checkUpdateRect, x, y)) { RunUpdateCheck(); return; }
         if (In(importRect, x, y))
         {
             OpenStartMenuImport();
@@ -4043,6 +4374,68 @@ struct SettingsOverlay : Overlay
         Paint();
     }
 
+    void Relayout()
+    {
+        int oldH = height;
+        Build();
+        if (height != oldH)
+            ResizeSurface(width, height);
+        Paint();
+    }
+
+    void RunUpdateCheck()
+    {
+        updateStatus = L"Проверяем обновления…";
+        Relayout();
+
+        SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        UpdateInfo info;
+        UpdateStatus status = CheckForUpdate(info);
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+
+        if (status == UpdateStatus::UpToDate)
+        {
+            updateStatus = L"У вас последняя версия.";
+            Relayout();
+            return;
+        }
+        if (status == UpdateStatus::Failed)
+        {
+            updateStatus = L"Не удалось проверить обновления.";
+            Relayout();
+            return;
+        }
+
+        updateStatus = L"Доступна версия " + info.version + L".";
+        Relayout();
+
+        std::wstring unused;
+        if (!DarkPrompt(L"Обновление",
+                        L"Установить версию " + info.version + L" и перезапустить лаунчер?",
+                        L"", false, L"Установить", unused))
+            return;
+
+        updateStatus = L"Скачивание обновления…";
+        Relayout();
+
+        SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        bool started = StartSelfUpdate(info);
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+
+        if (!started)
+        {
+            updateStatus = L"Не удалось скачать обновление.";
+            Relayout();
+            return;
+        }
+
+        app.config.autoUpdate = autoUpdate;
+        SaveConfig(app.config);
+        Close();
+        if (app.hwnd)
+            PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+    }
+
     void Apply()
     {
         std::wstring value = TrimStr(hotkey.text);
@@ -4077,6 +4470,7 @@ struct SettingsOverlay : Overlay
         SetAutoStart(autostart);
         app.config.hotkey = value;
         app.config.startWithWindows = autostart;
+        app.config.autoUpdate = autoUpdate;
         SaveConfig(app.config);
         Close();
     }
@@ -4088,6 +4482,8 @@ static void OpenSettings()
     dlg.hotkey.Set(app.config.hotkey);
     dlg.hotkeyFocused = true;
     dlg.autostart = app.config.startWithWindows;
+    dlg.autoUpdate = app.config.autoUpdate;
+    dlg.updateStatus = L"Версия " + std::wstring(kAppVersion);
     dlg.Build();
 
     RECT orc{};
@@ -5744,6 +6140,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     InitHotkey();
     MigrateAutostart();
     ShowLauncher();
+    StartAutoUpdateCheck();
 
     MSG msg;
     while (app.running && GetMessageW(&msg, nullptr, 0, 0) > 0)
