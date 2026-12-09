@@ -117,7 +117,7 @@ cmake --build build --config Release -j 4
   для меню в стиле Windows 11, `GroupContents` — для Windows 10). Понимает и
   папки: у них `parent = -2`, содержимое лежит в записях с `parent = индекс папки`;
 - **нативный «Пуск» Windows 11** — `start2.bin` процесса `StartMenuExperienceHost`
-  (расшифровка AES + MT19937).
+  (расшифровка AES + MT19937). Папки там — объекты `pinType: 2` с именем и `items`.
 
 Перед импортом предлагается два режима:
 

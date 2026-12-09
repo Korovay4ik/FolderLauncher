@@ -2636,7 +2636,7 @@ static bool ReadStart11Pinned(std::vector<Item>& items, int& unknown)
     return true;
 }
 
-static bool ReadNativePinned(std::vector<std::wstring>& ids)
+static bool ReadNativePinned(std::vector<Item>& items, int& unknown)
 {
     std::string text;
     if (!ReadStartMenuPins(text))
@@ -2657,35 +2657,55 @@ static bool ReadNativePinned(std::vector<std::wstring>& ids)
 
     for (const auto& pin : doc["pinnedList"])
     {
-        if (!pin.is_object()) continue;
+        if (!pin.is_object())
+            continue;
+
+        // Папка «Закреплено» в нативном start2.bin.
+        if (pin.value("pinType", 1) == 2 && pin.contains("items") && pin["items"].is_array())
+        {
+            Item folder;
+            folder.type = L"folder";
+            folder.name = Widen(pin.value("name", std::string()));
+            if (folder.name.empty())
+                folder.name = L"Папка";
+
+            for (const auto& child : pin["items"])
+            {
+                if (!child.is_object()) continue;
+                Item it;
+                std::wstring id = Widen(child.value("id", std::string()));
+                if (ResolvePinnedId(id, it))
+                    folder.items.push_back(std::move(it));
+                else
+                    unknown++;
+            }
+            if (!folder.items.empty())
+                items.push_back(std::move(folder));
+            continue;
+        }
+
         std::wstring id = Widen(pin.value("id", std::string()));
-        if (id.size() > 2)
-            ids.push_back(std::move(id));
+        if (id.empty())
+            continue;
+
+        Item it;
+        if (ResolvePinnedId(id, it))
+            items.push_back(std::move(it));
+        else
+            unknown++;
     }
-    return !ids.empty();
+    return !items.empty();
 }
 
 static PinnedStartApps LoadPinnedStartApps()
 {
     PinnedStartApps result;
 
-    if (!ReadStart11Pinned(result.items, result.unknown))
+    if (!ReadStart11Pinned(result.items, result.unknown) &&
+        !ReadNativePinned(result.items, result.unknown))
     {
-        std::vector<std::wstring> ids;
-        if (!ReadNativePinned(ids))
-        {
-            result.failed = true;
-            return result;
-        }
-
-        for (const auto& id : ids)
-        {
-            Item it;
-            if (ResolvePinnedId(id, it))
-                result.items.push_back(std::move(it));
-            else
-                result.unknown++;
-        }
+        result.failed = true;
+        return result;
     }
 
     // Одинаковые элементы — один раз.
@@ -3841,7 +3861,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.0.6";
+static const wchar_t* kAppVersion = L"1.0.7";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
