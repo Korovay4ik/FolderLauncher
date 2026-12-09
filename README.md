@@ -108,11 +108,11 @@ cmake --build build --config Release -j 4
 
 ## Импорт из меню «Пуск»
 
-В настройках есть кнопка **«Импортировать из меню «Пуск»…»**. Она читает ярлыки
-из `%APPDATA%\Microsoft\Windows\Start Menu\Programs` и
-`%ProgramData%\Microsoft\Windows\Start Menu\Programs`, сохраняя структуру папок,
-и добавляет приложения Microsoft Store. Скрытые ярлыки, деинсталляторы и
-`Startup` пропускаются.
+В настройках есть кнопка **«Импортировать из меню «Пуск»…»**. Она читает раздел
+«Все приложения»: ярлыки из `%APPDATA%\Microsoft\Windows\Start Menu\Programs` и
+`%ProgramData%\Microsoft\Windows\Start Menu\Programs` (со структурой папок) и
+добавляет упакованные приложения Microsoft Store. Скрытые ярлыки, деинсталляторы
+и `Startup` пропускаются, одинаковые названия не дублируются.
 
 Перед импортом предлагается два режима:
 
