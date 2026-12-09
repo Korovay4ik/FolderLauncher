@@ -974,16 +974,6 @@ static void PreparePreview(Item& folder, int count = 4)
     }
 }
 
-static void PrepareRootIcons(std::vector<Item>& items)
-{
-    if (!g_folderIcon) g_folderIcon = LoadShellIcon(L"C:\\Windows");
-    for (auto& it : items)
-    {
-        if (!it.icon) it.icon = GetIconFor(it);
-        if (it.IsFolder()) PreparePreview(it);
-    }
-}
-
 static void PrepareDeep(Item& folder)
 {
     if (!folder.IsFolder()) return;
@@ -1045,6 +1035,8 @@ struct AppState
     std::vector<TileShift> tileShifts;
     float gridX = 0, gridY = 0, gridW = 126, gridH = 124;
     int gridCols = 5;
+    int scrollRow = 0;
+    int visibleRows = 0;
 
     int pressDockIndex = -1;
     bool dockDragging = false;
@@ -1205,6 +1197,7 @@ static Layout ComputeLayout(int count, bool folderHeader)
     else if (count <= 8) l.columns = 4;
     else
     {
+        l.columns = 0;
         double best = 1e9;
         for (int c = 1; c <= 8; ++c)
         {
@@ -1366,6 +1359,23 @@ static void DrawTile(Graphics& g, Item& it, int index)
     float iconSize = 62 * s;
     float iconX = tile.X + (tile.Width - iconSize) / 2;
     float iconY = tile.Y + 10 * s;
+
+    // Иконки грузятся по мере показа, чтобы большие наборы не тормозили старт.
+    if (it.IsFolder())
+    {
+        if (it.preview.empty() && !it.items.empty())
+            PreparePreview(it);
+        if (!it.icon)
+        {
+            if (!g_folderIcon)
+                g_folderIcon = LoadShellIcon(L"C:\\Windows");
+            it.icon = g_folderIcon;
+        }
+    }
+    else if (!it.icon)
+    {
+        it.icon = GetIconFor(it);
+    }
 
     if (!it.preview.empty())
     {
@@ -1711,17 +1721,45 @@ static void DrawContent(Graphics& g)
     app.gridW = tileW;
     app.gridH = tileH;
 
+    // Область сетки ограничена доком снизу: при большом наборе нужна прокрутка.
+    float dockH = DockHeightDip(app.layout.widthDip) * s;
+    float gridTop = startY;
+    // Восемь пикселей — верхний отступ дока, сетке они не мешают.
+    float gridBottom = panel.GetBottom() - 16 * s - dockH + 8 * s;
+    int rows = (count + columns - 1) / columns;
+    app.visibleRows = std::max(1, (int)((gridBottom - gridTop) / tileH));
+    int maxFirstRow = std::max(0, rows - app.visibleRows);
+    if (app.scrollRow > maxFirstRow) app.scrollRow = maxFirstRow;
+    if (app.scrollRow < 0) app.scrollRow = 0;
+    if (rows <= app.visibleRows) app.scrollRow = 0;
+
     for (int i = 0; i < count; ++i)
     {
         int col = i % columns;
         int row = i / columns;
         RECT r{};
+        if (row < app.scrollRow || row >= app.scrollRow + app.visibleRows)
+        {
+            app.tileRects.push_back(r);
+            continue;
+        }
+        int shownRow = row - app.scrollRow;
         r.left = (LONG)(startX + col * tileW);
-        r.top = (LONG)(startY + row * tileH);
+        r.top = (LONG)(startY + shownRow * tileH);
         r.right = (LONG)(r.left + tileW);
         r.bottom = (LONG)(r.top + tileH);
         app.tileRects.push_back(r);
         DrawTile(g, *app.visible[i], i);
+    }
+
+    if (rows > app.visibleRows)
+    {
+        float trackH = gridBottom - gridTop;
+        float thumbH = std::max(24 * s, trackH * app.visibleRows / (float)rows);
+        float t = maxFirstRow > 0 ? app.scrollRow / (float)maxFirstRow : 0.0f;
+        float ty = gridTop + t * (trackH - thumbH);
+        FillRounded(g, RectF(panel.GetRight() - 10 * s, ty, 3 * s, thumbH), 1.5f * s,
+                    Color(70, 255, 255, 255));
     }
 
     if (app.dragging && !app.dropIntoFolder && app.dropSlot >= 0 &&
@@ -1976,7 +2014,6 @@ static void ClearSelection()
 
 static void RefreshState()
 {
-    PrepareRootIcons(app.config.items);
     if (app.currentFolder) PrepareDeep(*app.currentFolder);
     PreparePinnedIcons();
     SetVisibleItems();
@@ -1990,6 +2027,7 @@ static void ShowRoot()
     app.currentFolder = nullptr;
     app.folderStack.clear();
     app.query.clear();
+    app.scrollRow = 0;
     ClearSelection();
     SetVisibleItems();
     ApplyLayout((int)app.visible.size(), false);
@@ -2000,6 +2038,7 @@ static void ShowFolder(Item* folder)
 {
     app.searchMode = false;
     app.query.clear();
+    app.scrollRow = 0;
     ClearSelection();
     app.currentFolder = folder;
     PrepareDeep(*folder);
@@ -2098,6 +2137,8 @@ static void ActivateSelected(bool elevated)
 
 static void UpdateSearch()
 {
+    app.scrollRow = 0;
+
     if (app.query.empty())
     {
         app.searchMode = false;
@@ -2109,10 +2150,6 @@ static void UpdateSearch()
 
     std::vector<Item*> results;
     CollectMatches(app.config.items, app.query, results);
-    for (auto* item : results)
-    {
-        if (!item->icon) item->icon = GetIconFor(*item);
-    }
     app.searchMode = true;
     app.visible = results;
     app.selected = results.empty() ? -1 : 0;
@@ -2136,6 +2173,15 @@ static void MoveSelection(int dx, int dy)
     if (next < 0) next = 0;
     if (next >= (int)app.visible.size()) next = (int)app.visible.size() - 1;
     app.selected = next;
+
+    if (app.visibleRows > 0)
+    {
+        int row = next / columns;
+        if (row < app.scrollRow)
+            app.scrollRow = row;
+        if (row >= app.scrollRow + app.visibleRows)
+            app.scrollRow = row - app.visibleRows + 1;
+    }
     Render();
 }
 
@@ -2200,6 +2246,281 @@ static void AddPaths(const std::vector<std::wstring>& paths)
     SaveConfig(app.config);
     RefreshState();
     SetStatus(L"Добавлено: " + std::to_wstring(added));
+}
+
+// ---------------------------------------------------------------------------
+// Импорт из меню «Пуск»
+// ---------------------------------------------------------------------------
+struct StartMenuScan
+{
+    std::vector<Item> items;
+};
+
+static std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
+{
+    PWSTR raw = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &raw)) && raw)
+        out = raw;
+    if (raw)
+        CoTaskMemFree(raw);
+    return out;
+}
+
+static bool IsJunkShortcutName(const std::wstring& name)
+{
+    std::wstring n = Lower(name);
+    static const wchar_t* junk[] = {
+        L"uninstall", L"деинстал", L"удалить", L"readme", L"read me",
+        L"справка", L"help", L"release notes", L"changelog", L"website"
+    };
+    for (auto* word : junk)
+    {
+        if (n.find(word) != std::wstring::npos)
+            return true;
+    }
+    return false;
+}
+
+static Item* FindChildByName(std::vector<Item>& items, const std::wstring& name)
+{
+    std::wstring key = Lower(name);
+    for (auto& it : items)
+    {
+        if (Lower(it.name) == key)
+            return &it;
+    }
+    return nullptr;
+}
+
+static void ScanProgramsDir(const std::wstring& dir, std::vector<Item>& out, int depth)
+{
+    if (depth > 6) return;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+
+    do
+    {
+        std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+
+        std::wstring full = Join(dir, name);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (_wcsicmp(name.c_str(), L"Startup") == 0) continue;
+            if (FindChildByName(out, name)) continue;
+
+            std::vector<Item> children;
+            ScanProgramsDir(full, children, depth + 1);
+            if (children.empty()) continue;
+
+            Item folder;
+            folder.type = L"folder";
+            folder.name = name;
+            folder.items = std::move(children);
+            out.push_back(std::move(folder));
+        }
+        else
+        {
+            std::wstring ext = ExtensionOf(name);
+            if (ext != L".lnk" && ext != L".url") continue;
+
+            std::wstring stem = StemOf(name);
+            if (stem.empty() || IsJunkShortcutName(stem)) continue;
+            if (FindChildByName(out, stem)) continue;
+
+            Item it;
+            it.type = L"app";
+            it.name = stem;
+            it.path = full;
+            out.push_back(std::move(it));
+        }
+    } while (FindNextFileW(find, &fd));
+
+    FindClose(find);
+}
+
+static void CountTree(const std::vector<Item>& items, int& apps, int& folders)
+{
+    for (const auto& it : items)
+    {
+        if (it.IsFolder())
+        {
+            folders++;
+            CountTree(it.items, apps, folders);
+        }
+        else
+        {
+            apps++;
+        }
+    }
+}
+
+static int MergeTree(std::vector<Item>& dst, const std::vector<Item>& src)
+{
+    int added = 0;
+    for (const auto& srcItem : src)
+    {
+        Item* existing = FindChildByName(dst, srcItem.name);
+        if (srcItem.IsFolder())
+        {
+            if (existing && existing->IsFolder())
+                added += MergeTree(existing->items, srcItem.items);
+            else if (!existing)
+            {
+                dst.push_back(srcItem);
+                added++;
+            }
+        }
+        else if (!existing)
+        {
+            dst.push_back(srcItem);
+            added++;
+        }
+    }
+    return added;
+}
+
+static void SortTreeByName(std::vector<Item>& items)
+{
+    std::sort(items.begin(), items.end(),
+              [](const Item& a, const Item& b) { return Lower(a.name) < Lower(b.name); });
+    for (auto& it : items)
+    {
+        if (it.IsFolder())
+            SortTreeByName(it.items);
+    }
+}
+
+static int AppendStoreItems(std::vector<Item>& items)
+{
+    int added = 0;
+    for (const auto& appEntry : LoadStoreApps())
+    {
+        if (appEntry.aumid.empty()) continue;
+        if (FindChildByName(items, appEntry.name)) continue;
+
+        Item it;
+        it.type = L"aumid";
+        it.name = appEntry.name;
+        it.aumid = appEntry.aumid;
+        items.push_back(std::move(it));
+        added++;
+    }
+    return added;
+}
+
+static StartMenuScan ScanStartMenu()
+{
+    StartMenuScan scan;
+
+    std::wstring user = KnownFolderPath(FOLDERID_Programs);
+    if (!user.empty())
+        ScanProgramsDir(user, scan.items, 0);
+
+    std::wstring common = KnownFolderPath(FOLDERID_CommonPrograms);
+    if (!common.empty())
+    {
+        std::vector<Item> commonItems;
+        ScanProgramsDir(common, commonItems, 0);
+        MergeTree(scan.items, commonItems);
+    }
+
+    SortTreeByName(scan.items);
+    return scan;
+}
+
+static bool SameItemIdentity(const Item& a, const Item& b)
+{
+    if (Lower(a.name) != Lower(b.name))
+        return false;
+    if (!a.aumid.empty() || !b.aumid.empty())
+        return a.aumid == b.aumid;
+    if (!a.path.empty() || !b.path.empty())
+        return Lower(a.path) == Lower(b.path);
+    return a.type == b.type && a.command == b.command;
+}
+
+static void CollectPinnedItems(const std::vector<Item>& items, std::vector<Item>& out)
+{
+    for (const auto& it : items)
+    {
+        if (it.pinned)
+            out.push_back(it);
+        if (it.IsFolder())
+            CollectPinnedItems(it.items, out);
+    }
+}
+
+static Item* FindByIdentity(std::vector<Item>& items, const Item& ref)
+{
+    for (auto& it : items)
+    {
+        if (SameItemIdentity(it, ref))
+            return &it;
+        if (it.IsFolder())
+        {
+            if (Item* found = FindByIdentity(it.items, ref))
+                return found;
+        }
+    }
+    return nullptr;
+}
+
+static void BackupConfigFile()
+{
+    std::wstring source = ConfigPath();
+    if (!FileExists(source)) return;
+    WriteTextFile(Join(ConfigDirectory(), L"config.backup.json"), Narrow(ReadTextFile(source)));
+}
+
+static void ImportStartMenu(std::vector<Item> scanned, bool replace)
+{
+    BackupConfigFile();
+
+    // Указатели на элементы старого дерева больше не действительны.
+    app.currentFolder = nullptr;
+    app.folderStack.clear();
+    app.searchMode = false;
+    app.query.clear();
+    app.visible.clear();
+    app.selected = -1;
+    app.hover = -1;
+
+    if (replace)
+    {
+        std::vector<Item> pins;
+        CollectPinnedItems(app.config.items, pins);
+
+        SortTreeByName(scanned);
+        app.config.items = std::move(scanned);
+
+        // Закрепления сохраняем: находим тот же элемент в новом дереве,
+        // а если его там нет — оставляем в корне.
+        for (auto& pin : pins)
+        {
+            if (Item* found = FindByIdentity(app.config.items, pin))
+            {
+                found->pinned = true;
+                found->pinOrder = pin.pinOrder;
+            }
+            else
+            {
+                app.config.items.push_back(std::move(pin));
+            }
+        }
+    }
+    else
+    {
+        MergeTree(app.config.items, scanned);
+    }
+
+    EnsureUids(app.config.items);
+    SaveConfig(app.config);
+    RefreshState();
 }
 
 static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
@@ -2302,10 +2623,11 @@ static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk);
 static bool TryRegisterHotkey(const std::wstring& text);
 static void InitHotkey();
 static void OpenSettings();
+static void OpenStartMenuImport();
 static void RenameItem(Item* item);
 static void DeleteItem(Item* item);
 
-static bool g_overlayOpen = false;
+static int g_overlayOpen = 0;
 
 static std::wstring TrimStr(std::wstring s)
 {
@@ -2483,7 +2805,7 @@ void Overlay::ShowModal()
     if (!hwnd)
         return;
 
-    g_overlayOpen = true;
+    g_overlayOpen++;
     app.suppressHide++;
 
     ShowWindow(hwnd, SW_SHOW);
@@ -2510,7 +2832,7 @@ void Overlay::ShowModal()
     if (captureMouse)
         ReleaseCapture();
     app.suppressHide--;
-    g_overlayOpen = false;
+    g_overlayOpen--;
     if (app.suppressHide == 0 && IsWindowVisible(app.hwnd))
         SetForegroundWindow(app.hwnd);
 }
@@ -3205,11 +3527,12 @@ struct SettingsOverlay : Overlay
     std::wstring error;
 
     RECT hotkeyRect{}, checkBoxRect{}, checkRowRect{}, openRect{}, pathRect{};
-    RECT saveRect{}, cancelRect{}, closeRect{};
+    RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     float contentX = 0, contentW = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0;
+    float importLabelY = 0, importHintY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
-    int hintLines = 0, errorLines = 0;
+    int hintLines = 0, errorLines = 0, importHintLines = 0;
 
     void Build()
     {
@@ -3225,6 +3548,8 @@ struct SettingsOverlay : Overlay
         std::wstring hint = L"Например: Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space. "
                             L"Если комбинация занята, приложение подберёт свободную.";
         hintLines = (int)WrapText(hint, small, contentW).size();
+        std::wstring importHint = L"Ярлыки программ и приложения Microsoft Store, которые уже есть в меню «Пуск».";
+        importHintLines = (int)WrapText(importHint, small, contentW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
         float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
@@ -3233,7 +3558,10 @@ struct SettingsOverlay : Overlay
         float fieldY = hotkeyLabelY + 18 * s + 9 * s;
         hintY = fieldY + 40 * s + 7 * s;
         checkY = hintY + hintLines * 16 * s + 20 * s;
-        configLabelY = checkY + 20 * s + 22 * s;
+        importLabelY = checkY + 20 * s + 24 * s;
+        float importY = importLabelY + 18 * s + 9 * s;
+        importHintY = importY + 38 * s + 7 * s;
+        configLabelY = importHintY + importHintLines * 16 * s + 20 * s;
         pathY = configLabelY + 18 * s + 9 * s;
         errorY = pathY + 34 * s + 14 * s;
         footerY = (errorLines > 0 ? errorY + errorLines * 17 * s + 8 * s : pathY + 34 * s) + 24 * s;
@@ -3246,6 +3574,10 @@ struct SettingsOverlay : Overlay
                      (LONG)(pathY + 34 * s) };
         openRect = { (LONG)(contentX + contentW - openW), (LONG)pathY,
                      (LONG)(contentX + contentW), (LONG)(pathY + 34 * s) };
+
+        float importW = MeasureTextWidth(L"Импортировать из меню «Пуск»…", btnFont) + 34 * s;
+        importRect = { (LONG)contentX, (LONG)importY, (LONG)(contentX + importW),
+                       (LONG)(importY + 38 * s) };
 
         checkBoxRect = { (LONG)contentX, (LONG)checkY, (LONG)(contentX + 18 * s), (LONG)(checkY + 18 * s) };
         checkRowRect = { (LONG)contentX, (LONG)(checkY - 2 * s), (LONG)(contentX + contentW),
@@ -3320,6 +3652,22 @@ struct SettingsOverlay : Overlay
         DrawText(g, L"Запускать вместе с Windows", inputFont,
                  RectF(box.GetRight() + 10 * s, checkY - 2 * s, contentW - 30 * s, 22 * s), TextColor());
 
+        DrawText(g, L"Меню «Пуск»", labelFont,
+                 RectF(contentX, importLabelY, contentW, 18 * s), TextColor());
+
+        DrawGhostButton(g, RectF((REAL)importRect.left, (REAL)importRect.top,
+                                 (REAL)(importRect.right - importRect.left),
+                                 (REAL)(importRect.bottom - importRect.top)),
+                        L"Импортировать из меню «Пуск»…", btnFont, hover == 104);
+
+        {
+            std::wstring importHint = L"Ярлыки программ и приложения Microsoft Store, которые уже есть в меню «Пуск».";
+            auto wrapped = WrapText(importHint, hintFont, contentW);
+            for (size_t i = 0; i < wrapped.size(); ++i)
+                DrawText(g, wrapped[i], hintFont,
+                         RectF(contentX, importHintY + i * 16 * s, contentW, 16 * s), Dim());
+        }
+
         DrawText(g, L"Конфигурация", labelFont,
                  RectF(contentX, configLabelY, contentW, 18 * s), TextColor());
 
@@ -3375,6 +3723,7 @@ struct SettingsOverlay : Overlay
         else if (In(openRect, x, y)) h = 101;
         else if (In(cancelRect, x, y)) h = 102;
         else if (In(saveRect, x, y)) h = 103;
+        else if (In(importRect, x, y)) h = 104;
         if (h != hover)
         {
             hover = h;
@@ -3392,6 +3741,17 @@ struct SettingsOverlay : Overlay
             return;
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
+        if (In(importRect, x, y))
+        {
+            OpenStartMenuImport();
+            if (hwnd)
+            {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                Paint();
+            }
+            return;
+        }
         if (In(hotkeyRect, x, y))
         {
             hotkeyFocused = true;
@@ -3861,6 +4221,164 @@ static void OpenAppPicker()
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
+struct StartMenuOverlay : Overlay
+{
+    int apps = 0, folders = 0, store = 0;
+    bool replace = false;
+    bool ok = false;
+
+    RECT addRect{}, replaceRect{}, cancelRect{};
+    float contentX = 0, contentW = 0;
+    float titleY = 0, subtitleY = 0, statsY = 0, optionsY = 0, noteY = 0, footerY = 0;
+    int noteLines = 0;
+
+    void Build()
+    {
+        float s = app.scale;
+        int W = (int)std::lround(540 * s);
+        contentX = 46 * s;
+        contentW = W - contentX * 2;
+
+        FontFamily family(L"Segoe UI Variable Text");
+        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        std::wstring note = L"Перед импортом сохраним копию конфига в config.backup.json.";
+        noteLines = (int)WrapText(note, small, contentW).size();
+
+        float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
+        titleY = outer + innerTop;
+        subtitleY = titleY + 26 * s + 2 * s;
+        statsY = subtitleY + 18 * s + 16 * s;
+        optionsY = statsY + (store > 0 ? 2 : 1) * 17 * s + 18 * s;
+
+        addRect = { (LONG)contentX, (LONG)optionsY, (LONG)(contentX + contentW),
+                    (LONG)(optionsY + 58 * s) };
+        replaceRect = { (LONG)contentX, (LONG)(optionsY + 68 * s), (LONG)(contentX + contentW),
+                        (LONG)(optionsY + 126 * s) };
+        noteY = (float)replaceRect.bottom + 12 * s;
+        footerY = noteY + noteLines * 16 * s + 14 * s;
+
+        Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
+        float cw = std::max(84 * s, MeasureTextWidth(L"Отмена", btn) + 32 * s);
+        cancelRect = { (LONG)(contentX + contentW - cw), (LONG)footerY,
+                       (LONG)(contentX + contentW), (LONG)(footerY + 38 * s) };
+
+        width = W;
+        height = (int)std::lround(footerY + 38 * s + innerBottom + outer);
+    }
+
+    void DrawOption(Graphics& g, RECT r, const wchar_t* title, const wchar_t* desc, bool hot)
+    {
+        float s = app.scale;
+        RectF box((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+        FillRounded(g, box, 12 * s, Color(14, 255, 255, 255));
+        StrokeRounded(g, box, 12 * s, hot ? Accent() : Color(31, 255, 255, 255), 1.0f);
+
+        FontFamily family(L"Segoe UI Variable Text");
+        Font bold(&family, 14 * s, FontStyleBold, UnitPixel);
+        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        DrawText(g, title, bold, RectF(box.X + 14 * s, box.Y + 9 * s, box.Width - 28 * s, 20 * s),
+                 TextColor());
+        DrawText(g, desc, small, RectF(box.X + 14 * s, box.Y + 31 * s, box.Width - 28 * s, 18 * s),
+                 Muted());
+    }
+
+    void Draw(Graphics& g) override
+    {
+        float s = app.scale;
+        PaintOverlayPanel(g, width, height, 18 * s, 22 * s);
+
+        FontFamily family(L"Segoe UI Variable Text");
+        FontFamily displayFamily(L"Segoe UI Variable Display");
+        Font title(&displayFamily, 20 * s, FontStyleBold, UnitPixel);
+        Font subtitle(&family, 12.5f * s, FontStyleRegular, UnitPixel);
+        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
+
+        DrawText(g, L"Импорт из меню «Пуск»", title, RectF(contentX, titleY, contentW, 26 * s),
+                 TextColor());
+        DrawText(g, L"Что сделать с текущим содержимым?", subtitle,
+                 RectF(contentX, subtitleY, contentW, 18 * s), Muted());
+
+        DrawText(g, L"Программ: " + std::to_wstring(apps) + L", папок: " + std::to_wstring(folders),
+                 small, RectF(contentX, statsY, contentW, 17 * s), Dim());
+        if (store > 0)
+            DrawText(g, L"Из них приложений Microsoft Store: " + std::to_wstring(store), small,
+                     RectF(contentX, statsY + 17 * s, contentW, 17 * s), Dim());
+
+        DrawOption(g, addRect, L"Дополнить", L"Оставить текущее и добавить новое", hover == 100);
+        DrawOption(g, replaceRect, L"Заменить",
+                   L"Корень станет как в меню «Пуск», закреплённое сохранится", hover == 101);
+
+        std::wstring note = L"Перед импортом сохраним копию конфига в config.backup.json.";
+        Font hintFont(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        auto wrapped = WrapText(note, hintFont, contentW);
+        for (size_t i = 0; i < wrapped.size(); ++i)
+            DrawText(g, wrapped[i], hintFont, RectF(contentX, noteY + i * 16 * s, contentW, 16 * s),
+                     Dim());
+
+        DrawGhostButton(g, RectF((REAL)cancelRect.left, (REAL)cancelRect.top,
+                                 (REAL)(cancelRect.right - cancelRect.left),
+                                 (REAL)(cancelRect.bottom - cancelRect.top)),
+                        L"Отмена", btn, hover == 102);
+    }
+
+    bool In(RECT r, int x, int y) const
+    {
+        return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    }
+
+    void OnMove(int x, int y) override
+    {
+        int h = -1;
+        if (In(addRect, x, y)) h = 100;
+        else if (In(replaceRect, x, y)) h = 101;
+        else if (In(cancelRect, x, y)) h = 102;
+
+        if (h != hover)
+        {
+            hover = h;
+            Paint();
+        }
+    }
+
+    void OnClick(int x, int y) override
+    {
+        if (x < 0 || y < 0 || x >= width || y >= height)
+        {
+            Close();
+            return;
+        }
+        if (In(cancelRect, x, y)) { Close(); return; }
+        if (In(addRect, x, y)) { replace = false; ok = true; Close(); return; }
+        if (In(replaceRect, x, y)) { replace = true; ok = true; Close(); return; }
+    }
+};
+
+static void OpenStartMenuImport()
+{
+    StartMenuScan scan = ScanStartMenu();
+    int store = AppendStoreItems(scan.items);
+    SortTreeByName(scan.items);
+
+    StartMenuOverlay dlg;
+    CountTree(scan.items, dlg.apps, dlg.folders);
+    dlg.store = store;
+    dlg.Build();
+
+    RECT orc{};
+    GetWindowRect(app.hwnd, &orc);
+    int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    if (y < 0) y = 0;
+
+    if (!dlg.Create(dlg.width, dlg.height, x, y))
+        return;
+
+    dlg.ShowModal();
+    if (dlg.ok)
+        ImportStartMenu(std::move(scan.items), dlg.replace);
+}
+
 static void NewFolder()
 {
     std::wstring name;
@@ -4209,6 +4727,7 @@ static void ShowLauncher()
     app.query.clear();
     app.searchMode = false;
     app.searchFocus = true;
+    app.scrollRow = 0;
     app.caretOn = true;
     app.currentFolder = nullptr;
     app.folderStack.clear();
@@ -4570,6 +5089,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
+    case WM_MOUSEWHEEL:
+    {
+        if (g_overlayOpen) return 0;
+        int count = (int)app.visible.size();
+        int columns = app.layout.columns;
+        if (app.searchMode)
+            columns = std::max(1, (int)((app.width - 96 * app.scale) / (126 * app.scale)));
+        int rows = columns > 0 ? (count + columns - 1) / columns : 0;
+        if (rows > app.visibleRows)
+        {
+            int step = GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? 3 : -3;
+            app.scrollRow += step;
+            int maxFirstRow = std::max(0, rows - app.visibleRows);
+            if (app.scrollRow > maxFirstRow) app.scrollRow = maxFirstRow;
+            if (app.scrollRow < 0) app.scrollRow = 0;
+            app.hover = -1;
+            Render();
+        }
+        return 0;
+    }
+
     case WM_LBUTTONUP:
     {
         if (g_overlayOpen) return 0;
@@ -4898,7 +5438,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     app.instance = instance;
     app.config = LoadConfig();
-    PrepareRootIcons(app.config.items);
     PreparePinnedIcons();
 
     WNDCLASSEXW wc{};
