@@ -102,6 +102,8 @@ cmake --build build --config Release -j 4
 
 Типы элементов: `app`, `folder`, `command`, `url`, `aumid`.
 Закреплённые элементы помечаются `"pinned": true` и полем `"pinOrder"`.
+Для `aumid` можно указать `"args"` — они передаются приложению при активации
+(например, Windows Terminal с `"args": "cmd.exe"`).
 
 ## Память
 
