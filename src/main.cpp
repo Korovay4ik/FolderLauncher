@@ -824,7 +824,7 @@ static std::shared_ptr<Bitmap> GetAumidIcon(const std::wstring& aumid)
     return r;
 }
 
-static bool ActivateStoreApp(const std::wstring& aumid)
+static bool ActivateStoreApp(const std::wstring& aumid, const std::wstring& args = {})
 {
     IApplicationActivationManager* mgr = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
@@ -833,7 +833,9 @@ static bool ActivateStoreApp(const std::wstring& aumid)
         return false;
 
     DWORD pid = 0;
-    HRESULT hr = mgr->ActivateApplication(aumid.c_str(), nullptr, AO_NONE, &pid);
+    HRESULT hr = mgr->ActivateApplication(aumid.c_str(),
+                                          args.empty() ? nullptr : args.c_str(),
+                                          AO_NONE, &pid);
     mgr->Release();
     return SUCCEEDED(hr);
 }
@@ -2056,7 +2058,7 @@ static bool Launch(Item& it, bool elevated)
     }
     else if (it.type == L"aumid")
     {
-        if (ActivateStoreApp(it.aumid))
+        if (ActivateStoreApp(it.aumid, it.args))
         {
             ShowWindow(app.hwnd, SW_HIDE);
             ClearSelection();
