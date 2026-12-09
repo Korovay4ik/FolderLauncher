@@ -2496,7 +2496,18 @@ static bool ContainsItemRef(const std::vector<Item>& items, const Item& ref)
 }
 
 // Start11 держит закреплённые в HKCU\Software\Stardock\Start8\Start8.ini.
-static bool ReadStart11Pinned(std::vector<std::wstring>& ids)
+// Папка — запись с parent = -2, её содержимое — записи с parent = индексу папки.
+struct Start11Entry
+{
+    std::wstring id;
+    int parent = -1;
+    int col = 0;
+    int row = 0;
+    long order = 0;
+    int index = -1;
+};
+
+static bool ReadStart11Pinned(std::vector<Item>& items, int& unknown)
 {
     DWORD win11 = 1, win11Size = sizeof(win11);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Stardock\\Start8\\Start8.ini\\Start8",
@@ -2519,7 +2530,7 @@ static bool ReadStart11Pinned(std::vector<std::wstring>& ids)
         return false;
     }
 
-    std::vector<std::pair<long, std::wstring>> entries;
+    std::vector<Start11Entry> entries;
     entries.reserve(values);
 
     for (DWORD i = 0; i < values; ++i)
@@ -2550,24 +2561,78 @@ static bool ReadStart11Pinned(std::vector<std::wstring>& ids)
             start = bar + 1;
         }
 
-        long order = (long)i;
-        if (parts.size() > 7)
-            order = _wtoi(parts[7].c_str());
-        else if (parts.size() > 4)
-            order = _wtoi(parts[4].c_str()) * 100 + _wtoi(parts[3].c_str());
+        Start11Entry entry;
+        entry.id = parts[0];
+        entry.index = (int)i;
+        entry.order = (long)i;
+        if (!name.empty() && iswdigit(name[0]))
+            entry.index = _wtoi(name.c_str());
+        if (parts.size() > 1) entry.parent = _wtoi(parts[1].c_str());
+        if (parts.size() > 3) entry.col = _wtoi(parts[3].c_str());
+        if (parts.size() > 4) entry.row = _wtoi(parts[4].c_str());
+        if (parts.size() > 7) entry.order = _wtoi(parts[7].c_str());
 
-        entries.emplace_back(order, parts[0]);
+        entries.push_back(std::move(entry));
     }
     RegCloseKey(key);
 
     if (entries.empty()) return false;
 
-    std::sort(entries.begin(), entries.end(),
-              [](const std::pair<long, std::wstring>& a, const std::pair<long, std::wstring>& b)
+    std::vector<std::pair<long, Item>> root;
+
+    for (const auto& entry : entries)
+    {
+        if (entry.parent == -1)
+        {
+            Item it;
+            if (ResolvePinnedId(entry.id, it))
+                root.emplace_back(entry.order, std::move(it));
+            else
+                unknown++;
+            continue;
+        }
+
+        if (entry.parent != -2)
+            continue;
+
+        Item folder;
+        folder.type = L"folder";
+        folder.name = entry.id;
+        if (!folder.name.empty() && folder.name[0] == L'$')
+            folder.name.erase(0, 1);
+        if (folder.name.empty())
+            folder.name = L"Папка";
+
+        std::vector<const Start11Entry*> kids;
+        for (const auto& child : entries)
+        {
+            if (child.parent == entry.index)
+                kids.push_back(&child);
+        }
+        std::sort(kids.begin(), kids.end(),
+                  [](const Start11Entry* a, const Start11Entry* b)
+                  { return (long)a->row * 1000 + a->col < (long)b->row * 1000 + b->col; });
+
+        for (const Start11Entry* kid : kids)
+        {
+            Item child;
+            if (ResolvePinnedId(kid->id, child))
+                folder.items.push_back(std::move(child));
+            else
+                unknown++;
+        }
+
+        root.emplace_back(entry.order, std::move(folder));
+    }
+
+    if (root.empty()) return false;
+
+    std::sort(root.begin(), root.end(),
+              [](const std::pair<long, Item>& a, const std::pair<long, Item>& b)
               { return a.first < b.first; });
 
-    for (auto& entry : entries)
-        ids.push_back(std::move(entry.second));
+    for (auto& entry : root)
+        items.push_back(std::move(entry.second));
     return true;
 }
 
@@ -2604,20 +2669,23 @@ static PinnedStartApps LoadPinnedStartApps()
 {
     PinnedStartApps result;
 
-    std::vector<std::wstring> ids;
-    if (!ReadStart11Pinned(ids) && !ReadNativePinned(ids))
+    if (!ReadStart11Pinned(result.items, result.unknown))
     {
-        result.failed = true;
-        return result;
-    }
+        std::vector<std::wstring> ids;
+        if (!ReadNativePinned(ids))
+        {
+            result.failed = true;
+            return result;
+        }
 
-    for (const auto& id : ids)
-    {
-        Item it;
-        if (ResolvePinnedId(id, it))
-            result.items.push_back(std::move(it));
-        else
-            result.unknown++;
+        for (const auto& id : ids)
+        {
+            Item it;
+            if (ResolvePinnedId(id, it))
+                result.items.push_back(std::move(it));
+            else
+                result.unknown++;
+        }
     }
 
     // Одинаковые элементы — один раз.
@@ -3773,7 +3841,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.0.5";
+static const wchar_t* kAppVersion = L"1.0.6";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 

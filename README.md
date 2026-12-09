@@ -114,7 +114,8 @@ cmake --build build --config Release -j 4
 берутся названия и иконки. Источники:
 
 - **Start11** — ветка `HKCU\Software\Stardock\Start8\Start8.ini` (`GroupContents11`
-  для меню в стиле Windows 11, `GroupContents` — для Windows 10);
+  для меню в стиле Windows 11, `GroupContents` — для Windows 10). Понимает и
+  папки: у них `parent = -2`, содержимое лежит в записях с `parent = индекс папки`;
 - **нативный «Пуск» Windows 11** — `start2.bin` процесса `StartMenuExperienceHost`
   (расшифровка AES + MT19937).
 
