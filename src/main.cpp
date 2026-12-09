@@ -1056,7 +1056,7 @@ struct AppState
     int dockDragIndex = -1;
     int dockDropSlot = -1;
     std::vector<TileShift> dockShifts;
-    RECT searchRect{}, addRect{}, settingsRect{}, closeRect{}, backRect{};
+    RECT searchRect{}, addRect{}, settingsRect{}, closeRect{}, backRect{}, powerRect{};
     Layout layout;
 
     int suppressHide = 0;
@@ -1577,13 +1577,15 @@ static void DrawSearchAndHeader(Graphics& g)
     float button = 34 * s;
     float closeX = panel.GetRight() - 18 * s - button;
     float settingsX = closeX - 40 * s;
-    float addX = settingsX - 40 * s;
+    float powerX = settingsX - 40 * s;
+    float addX = powerX - 40 * s;
     float clockRight = addX - 10 * s;
     float clockW = 52 * s;
     float clockLeft = clockRight - clockW;
 
     app.closeRect = { (LONG)closeX, (LONG)(panel.Y + 13 * s), (LONG)(closeX + button), (LONG)(panel.Y + 13 * s + button) };
     app.settingsRect = { (LONG)settingsX, (LONG)(panel.Y + 13 * s), (LONG)(settingsX + button), (LONG)(panel.Y + 13 * s + button) };
+    app.powerRect = { (LONG)powerX, (LONG)(panel.Y + 13 * s), (LONG)(powerX + button), (LONG)(panel.Y + 13 * s + button) };
     app.addRect = { (LONG)addX, (LONG)(panel.Y + 13 * s), (LONG)(addX + button), (LONG)(panel.Y + 13 * s + button) };
 
     float searchW = clockLeft - 12 * s - (panel.X + 22 * s);
@@ -1635,6 +1637,7 @@ static void DrawSearchAndHeader(Graphics& g)
     GetCursorPos(&p);
     ScreenToClient(app.hwnd, &p);
     auto inRect = [&](RECT r) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; };
+    DrawButton(app.powerRect, L"\uE7E8", inRect(app.powerRect));
     DrawButton(app.addRect, L"\uE710", inRect(app.addRect));
     DrawButton(app.settingsRect, L"\uE713", inRect(app.settingsRect));
     DrawButton(app.closeRect, L"\uE711", inRect(app.closeRect));
@@ -2087,6 +2090,37 @@ static void BackOneLevel()
     Render();
 }
 
+static bool ResolveShortcut(const std::wstring& path, std::wstring& target, std::wstring& args)
+{
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&link)) ||
+        !link)
+        return false;
+
+    bool ok = false;
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file)) && file)
+    {
+        if (SUCCEEDED(file->Load(path.c_str(), STGM_READ)))
+        {
+            wchar_t buffer[MAX_PATH]{};
+            WIN32_FIND_DATAW data{};
+            if (SUCCEEDED(link->GetPath(buffer, MAX_PATH, &data, SLGP_RAWPATH)) && buffer[0])
+            {
+                wchar_t argsBuffer[1024]{};
+                link->GetArguments(argsBuffer, 1024);
+                target = buffer;
+                args = argsBuffer;
+                ok = true;
+            }
+        }
+        file->Release();
+    }
+    link->Release();
+    return ok;
+}
+
 static bool Launch(Item& it, bool elevated)
 {
     if (it.IsFolder())
@@ -2110,21 +2144,58 @@ static bool Launch(Item& it, bool elevated)
     }
     else if (it.type == L"aumid")
     {
-        if (ActivateStoreApp(it.aumid, it.args))
+        if (elevated)
+        {
+            // Store/UWP поднять нельзя; вин32-AUMID иногда содержит путь.
+            if (it.aumid.size() > 2 && it.aumid[1] == L':' && FileExists(it.aumid))
+            {
+                r = ShellExecuteW(app.hwnd, L"runas", it.aumid.c_str(), nullptr, nullptr,
+                                  SW_SHOWNORMAL);
+            }
+            else
+            {
+                SetStatus(L"Store-приложение нельзя запустить от администратора.", true);
+                return false;
+            }
+        }
+        else if (ActivateStoreApp(it.aumid, it.args))
         {
             ShowWindow(app.hwnd, SW_HIDE);
             ClearSelection();
             return true;
         }
-
-        std::wstring args = L"shell:AppsFolder\\" + it.aumid;
-        r = ShellExecuteW(app.hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        else
+        {
+            std::wstring args = L"shell:AppsFolder\\" + it.aumid;
+            r = ShellExecuteW(app.hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        }
     }
     else
     {
         std::wstring wd = it.path.empty() ? L"" : DirOf(it.path);
-        r = ShellExecuteW(app.hwnd, verb, it.path.c_str(), nullptr,
-                          wd.empty() ? nullptr : wd.c_str(), SW_SHOWNORMAL);
+        if (elevated && ExtensionOf(it.path) == L".lnk")
+        {
+            // Для ярлыка поднимаем его цель, иначе UAC может не сработать.
+            std::wstring target, args;
+            if (ResolveShortcut(it.path, target, args))
+            {
+                std::wstring targetDir = DirOf(target);
+                r = ShellExecuteW(app.hwnd, L"runas", target.c_str(),
+                                  args.empty() ? nullptr : args.c_str(),
+                                  targetDir.empty() ? nullptr : targetDir.c_str(),
+                                  SW_SHOWNORMAL);
+            }
+            else
+            {
+                r = ShellExecuteW(app.hwnd, verb, it.path.c_str(), nullptr,
+                                  wd.empty() ? nullptr : wd.c_str(), SW_SHOWNORMAL);
+            }
+        }
+        else
+        {
+            r = ShellExecuteW(app.hwnd, verb, it.path.c_str(), nullptr,
+                              wd.empty() ? nullptr : wd.c_str(), SW_SHOWNORMAL);
+        }
     }
 
     if ((INT_PTR)r <= 32)
@@ -3867,7 +3938,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.0.8";
+static const wchar_t* kAppVersion = L"1.0.9";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -5369,6 +5440,50 @@ static void ShowAddMenu(POINT pt)
     entries.push_back({ L"Новая папка…", false, false, false, [] { NewFolder(); } });
     RunDarkMenu(std::move(entries), pt.x, pt.y);
 }
+
+static void SuspendNow()
+{
+    HMODULE lib = GetModuleHandleW(L"powrprof.dll");
+    if (!lib)
+        lib = LoadLibraryW(L"powrprof.dll");
+    if (!lib)
+        return;
+
+    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    auto fn = (SetSuspendStateFn)GetProcAddress(lib, "SetSuspendState");
+    if (fn)
+        fn(FALSE, FALSE, FALSE);
+}
+
+static void ShowPowerMenu(POINT pt)
+{
+    std::vector<MenuEntry> entries;
+
+    entries.push_back({ L"Параметры входа", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:signinoptions", nullptr, nullptr, SW_SHOWNORMAL);
+    } });
+    entries.push_back({ L"", true });
+    entries.push_back({ L"Переключить пользователя", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"tsdiscon.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    } });
+    entries.push_back({ L"Выход", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/l", nullptr, SW_HIDE);
+    } });
+    entries.push_back({ L"Заблокировать", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"user32.dll,LockWorkStation", nullptr, SW_HIDE);
+    } });
+    entries.push_back({ L"", true });
+    entries.push_back({ L"Спящий режим", false, false, false, [] { SuspendNow(); } });
+    entries.push_back({ L"", true });
+    entries.push_back({ L"Завершение работы", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+    } });
+    entries.push_back({ L"Перезапуск", false, false, false, [] {
+        ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+    } });
+
+    RunDarkMenu(std::move(entries), pt.x, pt.y);
+}
 // ---------------------------------------------------------------------------
 // Трей / автозапуск / горячая клавиша
 // ---------------------------------------------------------------------------
@@ -6006,6 +6121,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (PtInRect(&app.addRect, cur)) hb = 0;
         else if (PtInRect(&app.settingsRect, cur)) hb = 1;
         else if (PtInRect(&app.closeRect, cur)) hb = 2;
+        else if (PtInRect(&app.powerRect, cur)) hb = 4;
         else if (app.currentFolder && PtInRect(&app.backRect, cur)) hb = 3;
 
         if (hover != app.hover || hb != app.hoverButton || hoverDock != app.hoverDock)
@@ -6179,6 +6295,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
 
+        if (in(app.powerRect))
+        {
+            POINT pt{ app.powerRect.left, app.powerRect.bottom + (LONG)(6 * app.scale) };
+            ClientToScreen(hwnd, &pt);
+            ShowPowerMenu(pt);
+            return 0;
+        }
         if (in(app.addRect))
         {
             POINT pt{ app.addRect.left, app.addRect.bottom + (LONG)(6 * app.scale) };
