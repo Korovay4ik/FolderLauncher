@@ -9,6 +9,7 @@
 #include <shlwapi.h>
 #include <gdiplus.h>
 #include <wincodec.h>
+#include <bcrypt.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include "json.hpp"
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2251,11 +2253,6 @@ static void AddPaths(const std::vector<std::wstring>& paths)
 // ---------------------------------------------------------------------------
 // Импорт из меню «Пуск»
 // ---------------------------------------------------------------------------
-struct StartMenuScan
-{
-    std::vector<Item> items;
-};
-
 static std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
 {
     PWSTR raw = nullptr;
@@ -2267,19 +2264,252 @@ static std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
     return out;
 }
 
-static bool IsJunkShortcutName(const std::wstring& name)
+static std::vector<unsigned char> ReadFileBytes(const std::wstring& path)
 {
-    std::wstring n = Lower(name);
-    static const wchar_t* junk[] = {
-        L"uninstall", L"деинстал", L"удалить", L"readme", L"read me",
-        L"справка", L"help", L"release notes", L"changelog", L"website"
-    };
-    for (auto* word : junk)
+    std::vector<unsigned char> data;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return data;
+
+    if (fseek(f, 0, SEEK_END) == 0)
     {
-        if (n.find(word) != std::wstring::npos)
+        long size = ftell(f);
+        if (size > 0)
+        {
+            data.resize((size_t)size);
+            fseek(f, 0, SEEK_SET);
+            if (fread(data.data(), 1, data.size(), f) != data.size())
+                data.clear();
+        }
+    }
+    fclose(f);
+    return data;
+}
+
+// Ключ/IV в start2.bin — ASCII-строки из MT19937.
+static std::vector<unsigned char> AlphaNumericKey(uint32_t seed, size_t length)
+{
+    std::mt19937 mt(seed);
+    uint32_t v = 0;
+    do
+    {
+        v = mt();
+    } while ((v / 0x3E9u) > 0x417873u);
+    mt.discard(v % 0x3E9u);
+
+    std::vector<unsigned char> out(length);
+    for (size_t i = 0; i < length; ++i)
+    {
+        uint32_t w = 0;
+        do
+        {
+            w = mt();
+        } while ((w / 0x60u) > 0x2AAAAA9u);
+        out[i] = (unsigned char)((w % 0x60u) + 0x20u);
+    }
+    return out;
+}
+
+static uint32_t UniformUint(std::mt19937& mt, uint32_t range)
+{
+    if (range == 0) return 0;
+    if (range == 0xFFFFFFFFu) return mt();
+
+    uint64_t bound = (uint64_t)range + 1;
+    uint64_t reject = 0x100000000ULL % bound;
+    uint32_t v = 0;
+    do
+    {
+        v = mt();
+    } while ((uint64_t)v < reject);
+    return (uint32_t)(v % bound);
+}
+
+static bool Aes256CbcDecrypt(const unsigned char* key, const unsigned char* iv,
+                             const std::vector<unsigned char>& cipher,
+                             std::vector<unsigned char>& plain)
+{
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE keyHandle = nullptr;
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) < 0)
+        return false;
+
+    do
+    {
+        if (BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC,
+                              sizeof(BCRYPT_CHAIN_MODE_CBC), 0) < 0)
+            break;
+
+        DWORD objectLength = 0, cb = 0;
+        if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objectLength,
+                              sizeof(objectLength), &cb, 0) < 0)
+            break;
+
+        std::vector<unsigned char> object(objectLength);
+        if (BCryptGenerateSymmetricKey(alg, &keyHandle, object.data(), objectLength,
+                                       (PUCHAR)key, 32, 0) < 0)
+            break;
+
+        plain.resize(cipher.size() + 16);
+        ULONG written = 0;
+        if (BCryptDecrypt(keyHandle, (PUCHAR)cipher.data(), (ULONG)cipher.size(),
+                          nullptr, (PUCHAR)iv, 16,
+                          plain.data(), (ULONG)plain.size(), &written, 0) < 0)
+            break;
+
+        plain.resize(written);
+        if (!plain.empty())
+        {
+            unsigned char pad = plain.back();
+            if (pad >= 1 && pad <= 16 && pad <= plain.size())
+                plain.resize(plain.size() - pad);
+        }
+        ok = !plain.empty();
+    } while (false);
+
+    if (keyHandle) BCryptDestroyKey(keyHandle);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static bool ReadStartMenuPins(std::string& out)
+{
+    std::wstring dir = Join(KnownFolderPath(FOLDERID_LocalAppData), L"Packages");
+    dir = Join(dir, L"Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy");
+    dir = Join(dir, L"LocalState");
+
+    std::vector<unsigned char> data = ReadFileBytes(Join(dir, L"start2.bin"));
+
+    static const unsigned char magic[16] = {
+        0xE2, 0x7A, 0xE1, 0x4B, 0x01, 0xFC, 0x4D, 0x1B,
+        0x9C, 0x00, 0x81, 0x0B, 0xDE, 0x6E, 0x51, 0x85
+    };
+    if (data.size() < 0x2C || memcmp(data.data(), magic, sizeof(magic)) != 0)
+        return false;
+
+    uint32_t ftLow = 0, ftHigh = 0, total = 0;
+    memcpy(&ftLow, data.data() + 0x20, 4);
+    memcpy(&ftHigh, data.data() + 0x24, 4);
+    memcpy(&total, data.data() + 0x28, 4);
+
+    if (total <= 0x200) return false;
+    size_t cipherLen = (size_t)total - 0x200;
+    if (cipherLen % 16 != 0) return false;
+
+    std::mt19937 padMt(0x00AF4D97u ^ ftLow);
+    size_t prePad = padMt() & 0x1FF;
+    size_t cipherOff = 0x2C + prePad;
+    if (cipherOff + cipherLen > data.size()) return false;
+
+    std::vector<unsigned char> cipher(data.begin() + cipherOff,
+                                      data.begin() + cipherOff + cipherLen);
+
+    std::mt19937 symMt(ftHigh ^ ftLow ^ 0x3B21D91Eu);
+    uint32_t keySeed = symMt();
+    UniformUint(symMt, 0x80 - 0x40);
+    std::vector<unsigned char> key = AlphaNumericKey(keySeed, 32);
+
+    uint32_t ivSeed = symMt();
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        std::vector<unsigned char> iv = AlphaNumericKey(ivSeed, 16);
+        std::vector<unsigned char> plain;
+        if (Aes256CbcDecrypt(key.data(), iv.data(), cipher, plain) &&
+            !plain.empty() && plain[0] == '{')
+        {
+            out.assign(plain.begin(), plain.end());
             return true;
+        }
+        ivSeed = symMt();
     }
     return false;
+}
+
+struct PinnedStartApps
+{
+    std::vector<Item> items;
+    int unknown = 0;
+    bool failed = false;
+};
+
+static PinnedStartApps LoadPinnedStartApps()
+{
+    PinnedStartApps result;
+
+    std::string text;
+    if (!ReadStartMenuPins(text))
+    {
+        result.failed = true;
+        return result;
+    }
+
+    json doc;
+    try
+    {
+        doc = json::parse(text);
+    }
+    catch (...)
+    {
+        result.failed = true;
+        return result;
+    }
+
+    if (!doc.contains("pinnedList") || !doc["pinnedList"].is_array())
+    {
+        result.failed = true;
+        return result;
+    }
+
+    auto& apps = LoadStoreApps();
+    for (const auto& pin : doc["pinnedList"])
+    {
+        if (!pin.is_object()) continue;
+
+        std::wstring id = Widen(pin.value("id", std::string()));
+        if (id.size() < 3 || id[1] != L'~') continue;
+        std::wstring aumid = id.substr(2);
+
+        const StoreAppEntry* found = nullptr;
+        for (const auto& entry : apps)
+        {
+            if (Lower(entry.aumid) == Lower(aumid))
+            {
+                found = &entry;
+                break;
+            }
+        }
+        if (!found)
+        {
+            result.unknown++;
+            continue;
+        }
+
+        Item it;
+        it.type = L"aumid";
+        it.name = found->name;
+        it.aumid = found->aumid;
+        result.items.push_back(std::move(it));
+    }
+
+    // Одинаковые названия — один раз.
+    std::vector<Item> unique;
+    for (auto& it : result.items)
+    {
+        bool duplicate = false;
+        for (const auto& seen : unique)
+        {
+            if (Lower(seen.name) == Lower(it.name))
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            unique.push_back(std::move(it));
+    }
+    result.items = std::move(unique);
+    return result;
 }
 
 static Item* FindChildByName(std::vector<Item>& items, const std::wstring& name)
@@ -2291,72 +2521,6 @@ static Item* FindChildByName(std::vector<Item>& items, const std::wstring& name)
             return &it;
     }
     return nullptr;
-}
-
-static void ScanProgramsDir(const std::wstring& dir, std::vector<Item>& out, int depth)
-{
-    if (depth > 6) return;
-
-    WIN32_FIND_DATAW fd{};
-    HANDLE find = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
-    if (find == INVALID_HANDLE_VALUE) return;
-
-    do
-    {
-        std::wstring name = fd.cFileName;
-        if (name == L"." || name == L"..") continue;
-        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-
-        std::wstring full = Join(dir, name);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-        {
-            if (_wcsicmp(name.c_str(), L"Startup") == 0) continue;
-            if (FindChildByName(out, name)) continue;
-
-            std::vector<Item> children;
-            ScanProgramsDir(full, children, depth + 1);
-            if (children.empty()) continue;
-
-            Item folder;
-            folder.type = L"folder";
-            folder.name = name;
-            folder.items = std::move(children);
-            out.push_back(std::move(folder));
-        }
-        else
-        {
-            std::wstring ext = ExtensionOf(name);
-            if (ext != L".lnk" && ext != L".url") continue;
-
-            std::wstring stem = StemOf(name);
-            if (stem.empty() || IsJunkShortcutName(stem)) continue;
-            if (FindChildByName(out, stem)) continue;
-
-            Item it;
-            it.type = L"app";
-            it.name = stem;
-            it.path = full;
-            out.push_back(std::move(it));
-        }
-    } while (FindNextFileW(find, &fd));
-
-    FindClose(find);
-}
-
-static void CountTree(const std::vector<Item>& items, int& apps, int& folders)
-{
-    for (const auto& it : items)
-    {
-        if (it.IsFolder())
-        {
-            folders++;
-            CountTree(it.items, apps, folders);
-        }
-        else
-        {
-            apps++;
-        }
-    }
 }
 
 static int MergeTree(std::vector<Item>& dst, const std::vector<Item>& src)
@@ -2382,84 +2546,6 @@ static int MergeTree(std::vector<Item>& dst, const std::vector<Item>& src)
         }
     }
     return added;
-}
-
-static void SortTreeByName(std::vector<Item>& items)
-{
-    std::sort(items.begin(), items.end(),
-              [](const Item& a, const Item& b) { return Lower(a.name) < Lower(b.name); });
-    for (auto& it : items)
-    {
-        if (it.IsFolder())
-            SortTreeByName(it.items);
-    }
-}
-
-static bool ContainsItemName(const std::vector<Item>& items, const std::wstring& name)
-{
-    std::wstring key = Lower(name);
-    for (const auto& it : items)
-    {
-        if (Lower(it.name) == key)
-            return true;
-        if (it.IsFolder() && ContainsItemName(it.items, name))
-            return true;
-    }
-    return false;
-}
-
-static bool IsPackagedAumid(const std::wstring& aumid)
-{
-    // У упакованных приложений AUMID вида PackageFamilyName!AppId,
-    // где PackageFamilyName = Name_Издатель. Всё остальное — ярлыки Win32.
-    size_t bang = aumid.find(L'!');
-    if (bang == std::wstring::npos)
-        return false;
-    if (aumid.find(L'!', bang + 1) != std::wstring::npos)
-        return false;
-    if (aumid.find(L"Microsoft.AutoGenerated.") != std::wstring::npos)
-        return false;
-    return aumid.substr(0, bang).find(L'_') != std::wstring::npos;
-}
-
-static int AppendStoreItems(std::vector<Item>& items)
-{
-    int added = 0;
-    for (const auto& appEntry : LoadStoreApps())
-    {
-        if (!IsPackagedAumid(appEntry.aumid))
-            continue;
-        if (ContainsItemName(items, appEntry.name))
-            continue;
-
-        Item it;
-        it.type = L"aumid";
-        it.name = appEntry.name;
-        it.aumid = appEntry.aumid;
-        items.push_back(std::move(it));
-        added++;
-    }
-    return added;
-}
-
-static StartMenuScan ScanStartMenu()
-{
-    StartMenuScan scan;
-
-    std::wstring user = KnownFolderPath(FOLDERID_Programs);
-    if (!user.empty())
-        ScanProgramsDir(user, scan.items, 0);
-
-    std::wstring common = KnownFolderPath(FOLDERID_CommonPrograms);
-    if (!common.empty())
-    {
-        std::vector<Item> commonItems;
-        ScanProgramsDir(common, commonItems, 0);
-        MergeTree(scan.items, commonItems);
-    }
-
-    SortTreeByName(scan.items);
-    return scan;
 }
 
 static bool SameItemIdentity(const Item& a, const Item& b)
@@ -2524,7 +2610,6 @@ static void ImportStartMenu(std::vector<Item> scanned, bool replace)
         std::vector<Item> pins;
         CollectPinnedItems(app.config.items, pins);
 
-        SortTreeByName(scanned);
         app.config.items = std::move(scanned);
 
         // Закрепления сохраняем: находим тот же элемент в новом дереве,
@@ -3577,7 +3662,7 @@ struct SettingsOverlay : Overlay
         std::wstring hint = L"Например: Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space. "
                             L"Если комбинация занята, приложение подберёт свободную.";
         hintLines = (int)WrapText(hint, small, contentW).size();
-        std::wstring importHint = L"Раздел «Все приложения» меню «Пуск»: ярлыки, папки и приложения Microsoft Store.";
+        std::wstring importHint = L"Приложения, закреплённые в меню «Пуск» (раздел «Закреплено»).";
         importHintLines = (int)WrapText(importHint, small, contentW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
@@ -3690,7 +3775,7 @@ struct SettingsOverlay : Overlay
                         L"Импортировать из меню «Пуск»…", btnFont, hover == 104);
 
         {
-            std::wstring importHint = L"Раздел «Все приложения» меню «Пуск»: ярлыки, папки и приложения Microsoft Store.";
+            std::wstring importHint = L"Приложения, закреплённые в меню «Пуск» (раздел «Закреплено»).";
             auto wrapped = WrapText(importHint, hintFont, contentW);
             for (size_t i = 0; i < wrapped.size(); ++i)
                 DrawText(g, wrapped[i], hintFont,
@@ -4252,7 +4337,9 @@ static void OpenAppPicker()
 
 struct StartMenuOverlay : Overlay
 {
-    int apps = 0, folders = 0, store = 0;
+    int apps = 0, unknown = 0;
+    bool failed = false;
+    bool empty = false;
     bool replace = false;
     bool ok = false;
 
@@ -4277,13 +4364,24 @@ struct StartMenuOverlay : Overlay
         titleY = outer + innerTop;
         subtitleY = titleY + 26 * s + 2 * s;
         statsY = subtitleY + 18 * s + 16 * s;
-        optionsY = statsY + (store > 0 ? 2 : 1) * 17 * s + 18 * s;
+        optionsY = statsY + (1 + (unknown > 0 ? 1 : 0)) * 17 * s + 18 * s;
 
-        addRect = { (LONG)contentX, (LONG)optionsY, (LONG)(contentX + contentW),
-                    (LONG)(optionsY + 58 * s) };
-        replaceRect = { (LONG)contentX, (LONG)(optionsY + 68 * s), (LONG)(contentX + contentW),
-                        (LONG)(optionsY + 126 * s) };
-        noteY = (float)replaceRect.bottom + 12 * s;
+        float optionsBottom = 0;
+        if (failed || empty)
+        {
+            addRect = RECT{};
+            replaceRect = RECT{};
+            optionsBottom = statsY + 22 * s;
+        }
+        else
+        {
+            addRect = { (LONG)contentX, (LONG)optionsY, (LONG)(contentX + contentW),
+                        (LONG)(optionsY + 58 * s) };
+            replaceRect = { (LONG)contentX, (LONG)(optionsY + 68 * s), (LONG)(contentX + contentW),
+                            (LONG)(optionsY + 126 * s) };
+            optionsBottom = (float)replaceRect.bottom;
+        }
+        noteY = optionsBottom + 12 * s;
         footerY = noteY + noteLines * 16 * s + 14 * s;
 
         Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
@@ -4325,18 +4423,32 @@ struct StartMenuOverlay : Overlay
 
         DrawText(g, L"Импорт из меню «Пуск»", title, RectF(contentX, titleY, contentW, 26 * s),
                  TextColor());
-        DrawText(g, L"Раздел «Все приложения»: что сделать с текущим?", subtitle,
+        DrawText(g, L"Закреплённые приложения", subtitle,
                  RectF(contentX, subtitleY, contentW, 18 * s), Muted());
 
-        DrawText(g, L"Программ: " + std::to_wstring(apps) + L", папок: " + std::to_wstring(folders),
-                 small, RectF(contentX, statsY, contentW, 17 * s), Dim());
-        if (store > 0)
-            DrawText(g, L"Из них приложений Microsoft Store: " + std::to_wstring(store), small,
-                     RectF(contentX, statsY + 17 * s, contentW, 17 * s), Dim());
+        if (failed)
+        {
+            DrawText(g, L"Не удалось прочитать «Закреплено». Нужен Windows 11.", small,
+                     RectF(contentX, statsY, contentW, 17 * s), Color(255, 255, 122, 138));
+        }
+        else if (empty)
+        {
+            DrawText(g, L"В «Закреплено» нет приложений.", small,
+                     RectF(contentX, statsY, contentW, 17 * s), Dim());
+        }
+        else
+        {
+            DrawText(g, L"Закреплено приложений: " + std::to_wstring(apps), small,
+                     RectF(contentX, statsY, contentW, 17 * s), Dim());
+            if (unknown > 0)
+                DrawText(g, L"Не удалось распознать: " + std::to_wstring(unknown), small,
+                         RectF(contentX, statsY + 17 * s, contentW, 17 * s), Dim());
 
-        DrawOption(g, addRect, L"Дополнить", L"Оставить текущее и добавить новое", hover == 100);
-        DrawOption(g, replaceRect, L"Заменить",
-                   L"Корень станет как в меню «Пуск», закреплённое сохранится", hover == 101);
+            DrawOption(g, addRect, L"Дополнить", L"Оставить текущее и добавить закреплённое",
+                       hover == 100);
+            DrawOption(g, replaceRect, L"Заменить",
+                       L"Корень станет как «Закреплено», док сохранится", hover == 101);
+        }
 
         std::wstring note = L"Перед импортом сохраним копию конфига в config.backup.json.";
         Font hintFont(&family, 11.5f * s, FontStyleRegular, UnitPixel);
@@ -4359,9 +4471,12 @@ struct StartMenuOverlay : Overlay
     void OnMove(int x, int y) override
     {
         int h = -1;
-        if (In(addRect, x, y)) h = 100;
-        else if (In(replaceRect, x, y)) h = 101;
-        else if (In(cancelRect, x, y)) h = 102;
+        if (!failed && !empty)
+        {
+            if (In(addRect, x, y)) h = 100;
+            else if (In(replaceRect, x, y)) h = 101;
+        }
+        if (In(cancelRect, x, y)) h = 102;
 
         if (h != hover)
         {
@@ -4378,6 +4493,7 @@ struct StartMenuOverlay : Overlay
             return;
         }
         if (In(cancelRect, x, y)) { Close(); return; }
+        if (failed || empty) return;
         if (In(addRect, x, y)) { replace = false; ok = true; Close(); return; }
         if (In(replaceRect, x, y)) { replace = true; ok = true; Close(); return; }
     }
@@ -4385,13 +4501,13 @@ struct StartMenuOverlay : Overlay
 
 static void OpenStartMenuImport()
 {
-    StartMenuScan scan = ScanStartMenu();
-    int store = AppendStoreItems(scan.items);
-    SortTreeByName(scan.items);
+    PinnedStartApps pins = LoadPinnedStartApps();
 
     StartMenuOverlay dlg;
-    CountTree(scan.items, dlg.apps, dlg.folders);
-    dlg.store = store;
+    dlg.apps = (int)pins.items.size();
+    dlg.unknown = pins.unknown;
+    dlg.failed = pins.failed;
+    dlg.empty = pins.items.empty();
     dlg.Build();
 
     RECT orc{};
@@ -4405,7 +4521,7 @@ static void OpenStartMenuImport()
 
     dlg.ShowModal();
     if (dlg.ok)
-        ImportStartMenu(std::move(scan.items), dlg.replace);
+        ImportStartMenu(std::move(pins.items), dlg.replace);
 }
 
 static void NewFolder()
