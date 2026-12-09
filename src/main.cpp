@@ -328,6 +328,7 @@ struct Item
 struct Config
 {
     std::wstring hotkey = L"Alt+Space";
+    std::wstring position = L"center";
     bool startWithWindows = false;
     bool autoUpdate = true;
     bool winKey = false;
@@ -403,6 +404,10 @@ static Config ParseConfig(const std::wstring& text)
         json j = json::parse(Narrow(text));
         cfg.hotkey = JStr(j, "hotkey");
         if (cfg.hotkey.empty()) cfg.hotkey = L"Alt+Space";
+        cfg.position = JStr(j, "position");
+        if (cfg.position != L"center" && cfg.position != L"top" && cfg.position != L"bottom" &&
+            cfg.position != L"left" && cfg.position != L"right")
+            cfg.position = L"center";
         if (j.contains("startWithWindows") && j["startWithWindows"].is_boolean())
             cfg.startWithWindows = j["startWithWindows"].get<bool>();
         if (j.contains("autoUpdate") && j["autoUpdate"].is_boolean())
@@ -455,6 +460,7 @@ static void SaveConfig(const Config& cfg)
     CreateDirectoryW(ConfigDirectory().c_str(), nullptr);
     json j;
     j["hotkey"] = Narrow(cfg.hotkey);
+    j["position"] = Narrow(cfg.position);
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
     j["winKey"] = cfg.winKey;
@@ -1284,6 +1290,22 @@ static void RecreateSurface()
     ReleaseDC(nullptr, screen);
 }
 
+static void ClampToWorkArea(int& x, int& y, int width, int height)
+{
+    POINT pt{ x + width / 2, y + height / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    if (x + width > mi.rcWork.right) x = mi.rcWork.right - width;
+    if (y + height > mi.rcWork.bottom) y = mi.rcWork.bottom - height;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+}
+
 static void CenterOnCursorMonitor()
 {
     POINT pt;
@@ -1292,9 +1314,49 @@ static void CenterOnCursorMonitor()
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - app.width) / 2;
-    int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - app.height) / 2;
+
+    const RECT& work = mi.rcWork;
+    int x = work.left + (work.right - work.left - app.width) / 2;
+    int y = work.top + (work.bottom - work.top - app.height) / 2;
+    int margin = (int)std::lround(24 * app.scale);
+
+    if (app.config.position == L"top")
+        y = work.top + margin;
+    else if (app.config.position == L"bottom")
+        y = work.bottom - app.height - margin;
+    else if (app.config.position == L"left")
+        x = work.left + margin;
+    else if (app.config.position == L"right")
+        x = work.right - app.width - margin;
+
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+    if (x + app.width > work.right) x = work.right - app.width;
+    if (y + app.height > work.bottom) y = work.bottom - app.height;
+
     SetWindowPos(app.hwnd, HWND_TOPMOST, x, y, app.width, app.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+// Активация окна, даже если фокус был у рабочего стола или другого процесса.
+static void ForceForegroundWindow(HWND hwnd)
+{
+    if (!hwnd) return;
+
+    HWND foreground = GetForegroundWindow();
+    DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    DWORD currentThread = GetCurrentThreadId();
+    bool attached = false;
+
+    if (foregroundThread && foregroundThread != currentThread)
+        attached = AttachThreadInput(foregroundThread, currentThread, TRUE) != FALSE;
+
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+
+    if (attached)
+        AttachThreadInput(foregroundThread, currentThread, FALSE);
 }
 
 static void ApplyLayout(int count, bool folderHeader)
@@ -4287,6 +4349,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
     GetWindowRect(app.hwnd, &orc);
     int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    ClampToWorkArea(x, y, dlg.width, dlg.height);
 
     if (!dlg.Create(dlg.width, dlg.height, x, y))
         return false;
@@ -4299,7 +4362,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.0";
+static const wchar_t* kAppVersion = L"1.1.1";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -4573,6 +4636,7 @@ struct SettingsOverlay : Overlay
     bool autostart = false;
     bool autoUpdate = true;
     bool winKey = false;
+    std::wstring position = L"center";
     bool hotkeyFocused = true;
     std::wstring error;
     std::wstring updateStatus;
@@ -4581,8 +4645,10 @@ struct SettingsOverlay : Overlay
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     RECT winKeyBoxRect{}, winKeyRowRect{};
+    RECT posRects[5]{};
     float contentX = 0, contentW = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
+    float posLabelY = 0, posY = 0;
     float importLabelY = 0, importHintY = 0;
     float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
@@ -4614,7 +4680,9 @@ struct SettingsOverlay : Overlay
         hintY = fieldY + 40 * s + 7 * s;
         checkY = hintY + hintLines * 16 * s + 20 * s;
         winKeyY = checkY + 20 * s + 10 * s;
-        importLabelY = winKeyY + 20 * s + 24 * s;
+        posLabelY = winKeyY + 20 * s + 22 * s;
+        posY = posLabelY + 18 * s + 8 * s;
+        importLabelY = posY + 38 * s + 22 * s;
         float importY = importLabelY + 18 * s + 9 * s;
         importHintY = importY + 38 * s + 7 * s;
         updateLabelY = importHintY + importHintLines * 16 * s + 22 * s;
@@ -4647,6 +4715,17 @@ struct SettingsOverlay : Overlay
                           (LONG)(winKeyY + 18 * s) };
         winKeyRowRect = { (LONG)contentX, (LONG)(winKeyY - 2 * s), (LONG)(contentX + contentW),
                           (LONG)(winKeyY + 20 * s) };
+
+        {
+            float gap = 8 * s;
+            float pw = (contentW - gap * 4) / 5;
+            for (int i = 0; i < 5; ++i)
+            {
+                float left = contentX + i * (pw + gap);
+                posRects[i] = { (LONG)left, (LONG)posY, (LONG)(left + pw),
+                                (LONG)(posY + 38 * s) };
+            }
+        }
 
         updateBoxRect = { (LONG)contentX, (LONG)updateCheckY, (LONG)(contentX + 18 * s),
                           (LONG)(updateCheckY + 18 * s) };
@@ -4736,6 +4815,26 @@ struct SettingsOverlay : Overlay
         DrawText(g, L"Перехватывать клавишу Win", inputFont,
                  RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, contentW - 30 * s, 22 * s),
                  TextColor());
+
+        DrawText(g, L"Положение окна", labelFont,
+                 RectF(contentX, posLabelY, contentW, 18 * s), TextColor());
+
+        {
+            static const wchar_t* labels[5] = { L"Центр", L"Сверху", L"Снизу", L"Слева", L"Справа" };
+            static const wchar_t* values[5] = { L"center", L"top", L"bottom", L"left", L"right" };
+            Font posFont(&family, 12.5f * s, FontStyleBold, UnitPixel);
+            for (int i = 0; i < 5; ++i)
+            {
+                RectF rect((REAL)posRects[i].left, (REAL)posRects[i].top,
+                           (REAL)(posRects[i].right - posRects[i].left),
+                           (REAL)(posRects[i].bottom - posRects[i].top));
+                bool selected = position == values[i];
+                if (selected)
+                    DrawPrimaryButton(g, rect, labels[i], posFont, hover == 110 + i);
+                else
+                    DrawGhostButton(g, rect, labels[i], posFont, hover == 110 + i);
+            }
+        }
 
         DrawText(g, L"Меню «Пуск»", labelFont,
                  RectF(contentX, importLabelY, contentW, 18 * s), TextColor());
@@ -4844,6 +4943,17 @@ struct SettingsOverlay : Overlay
         else if (In(saveRect, x, y)) h = 103;
         else if (In(importRect, x, y)) h = 104;
         else if (In(checkUpdateRect, x, y)) h = 105;
+        else
+        {
+            for (int i = 0; i < 5; ++i)
+            {
+                if (In(posRects[i], x, y))
+                {
+                    h = 110 + i;
+                    break;
+                }
+            }
+        }
         if (h != hover)
         {
             hover = h;
@@ -4862,6 +4972,14 @@ struct SettingsOverlay : Overlay
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
         if (In(winKeyRowRect, x, y)) { winKey = !winKey; Paint(); return; }
+        for (int i = 0; i < 5; ++i)
+        {
+            if (!In(posRects[i], x, y)) continue;
+            static const wchar_t* values[5] = { L"center", L"top", L"bottom", L"left", L"right" };
+            position = values[i];
+            Paint();
+            return;
+        }
         if (In(updateRowRect, x, y)) { autoUpdate = !autoUpdate; Paint(); return; }
         if (In(checkUpdateRect, x, y)) { RunUpdateCheck(); return; }
         if (In(importRect, x, y))
@@ -5016,11 +5134,13 @@ struct SettingsOverlay : Overlay
         app.activeHotkey = value;
         SetAutoStart(autostart);
         app.config.hotkey = value;
+        app.config.position = position;
         app.config.startWithWindows = autostart;
         app.config.autoUpdate = autoUpdate;
         app.config.winKey = winKey;
         SetWinKeyHook(winKey);
         SaveConfig(app.config);
+        CenterOnCursorMonitor();
         Close();
     }
 };
@@ -5033,6 +5153,7 @@ static void OpenSettings()
     dlg.autostart = app.config.startWithWindows;
     dlg.autoUpdate = app.config.autoUpdate;
     dlg.winKey = app.config.winKey;
+    dlg.position = app.config.position;
     dlg.updateStatus = L"Версия " + std::wstring(kAppVersion);
     dlg.Build();
 
@@ -5040,6 +5161,7 @@ static void OpenSettings()
     GetWindowRect(app.hwnd, &orc);
     int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    ClampToWorkArea(x, y, dlg.width, dlg.height);
 
     if (dlg.Create(dlg.width, dlg.height, x, y))
         dlg.ShowModal();
@@ -5400,6 +5522,7 @@ static void OpenAppPicker()
     GetWindowRect(app.hwnd, &orc);
     int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    ClampToWorkArea(x, y, dlg.width, dlg.height);
     if (y < 0) y = 0;
 
     if (!dlg.Create(dlg.width, dlg.height, x, y))
@@ -5591,6 +5714,7 @@ static void OpenStartMenuImport()
     GetWindowRect(app.hwnd, &orc);
     int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    ClampToWorkArea(x, y, dlg.width, dlg.height);
     if (y < 0) y = 0;
 
     if (!dlg.Create(dlg.width, dlg.height, x, y))
@@ -6134,8 +6258,7 @@ static void ShowLauncher()
     SetVisibleItems();
     ApplyLayout((int)app.visible.size(), false);
     ShowWindow(app.hwnd, SW_SHOW);
-    SetForegroundWindow(app.hwnd);
-    SetFocus(app.hwnd);
+    ForceForegroundWindow(app.hwnd);
     Render();
 }
 
