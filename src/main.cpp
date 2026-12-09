@@ -2465,6 +2465,30 @@ static bool ResolvePinnedId(const std::wstring& rawId, Item& out)
     return false;
 }
 
+// Один и тот же элемент: совпал AUMID, путь или название (в пределах одного типа).
+static bool SameItemRef(const Item& a, const Item& b)
+{
+    if (a.IsFolder() != b.IsFolder())
+        return false;
+    if (!a.aumid.empty() && !b.aumid.empty() && Lower(a.aumid) == Lower(b.aumid))
+        return true;
+    if (!a.path.empty() && !b.path.empty() && Lower(a.path) == Lower(b.path))
+        return true;
+    return !a.name.empty() && Lower(a.name) == Lower(b.name);
+}
+
+static bool ContainsItemRef(const std::vector<Item>& items, const Item& ref)
+{
+    for (const auto& it : items)
+    {
+        if (SameItemRef(it, ref))
+            return true;
+        if (it.IsFolder() && ContainsItemRef(it.items, ref))
+            return true;
+    }
+    return false;
+}
+
 // Start11 держит закреплённые в HKCU\Software\Stardock\Start8\Start8.ini.
 static bool ReadStart11Pinned(std::vector<std::wstring>& ids)
 {
@@ -2590,14 +2614,14 @@ static PinnedStartApps LoadPinnedStartApps()
             result.unknown++;
     }
 
-    // Одинаковые названия — один раз.
+    // Одинаковые элементы — один раз.
     std::vector<Item> unique;
     for (auto& it : result.items)
     {
         bool duplicate = false;
         for (const auto& seen : unique)
         {
-            if (Lower(seen.name) == Lower(it.name))
+            if (SameItemRef(seen, it))
             {
                 duplicate = true;
                 break;
@@ -2621,27 +2645,36 @@ static Item* FindChildByName(std::vector<Item>& items, const std::wstring& name)
     return nullptr;
 }
 
-static int MergeTree(std::vector<Item>& dst, const std::vector<Item>& src)
+static int MergeTree(std::vector<Item>& dst, const std::vector<Item>& src,
+                     const std::vector<Item>& root)
 {
     int added = 0;
     for (const auto& srcItem : src)
     {
-        Item* existing = FindChildByName(dst, srcItem.name);
         if (srcItem.IsFolder())
         {
+            Item* existing = FindChildByName(dst, srcItem.name);
             if (existing && existing->IsFolder())
-                added += MergeTree(existing->items, srcItem.items);
-            else if (!existing)
             {
-                dst.push_back(srcItem);
-                added++;
+                added += MergeTree(existing->items, srcItem.items, root);
+                continue;
             }
-        }
-        else if (!existing)
-        {
+            if (existing)
+                continue;
+            if (ContainsItemRef(root, srcItem))
+                continue;
+
             dst.push_back(srcItem);
             added++;
+            continue;
         }
+
+        // Не добавляем то, что уже есть где-то в лаунчере.
+        if (ContainsItemRef(root, srcItem))
+            continue;
+
+        dst.push_back(srcItem);
+        added++;
     }
     return added;
 }
@@ -2727,7 +2760,7 @@ static void ImportStartMenu(std::vector<Item> scanned, bool replace)
     }
     else
     {
-        MergeTree(app.config.items, scanned);
+        MergeTree(app.config.items, scanned, app.config.items);
     }
 
     EnsureUids(app.config.items);
