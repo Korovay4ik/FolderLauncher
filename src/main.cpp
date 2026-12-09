@@ -11,6 +11,9 @@
 #include <wincodec.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#include <oledb.h>
+#include <oledberr.h>
+#include <msdasc.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include "json.hpp"
@@ -19,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -1032,6 +1036,7 @@ struct AppState
     std::vector<Item*> folderStack;
     std::vector<Item*> visible;
     std::vector<RECT> tileRects;
+    std::deque<Item> searchStorage;
     std::vector<Item*> dockItems;
     std::vector<RECT> dockRects;
     RECT dockBlock{};
@@ -1339,6 +1344,7 @@ static std::wstring InitialOf(const Item& it)
 {
     if (it.IsFolder()) return L"▣";
     if (it.type == L"url") return L"↗";
+    if (it.type == L"settings") return L"⚙";
     if (it.type == L"command") return L"›_";
     return it.name.empty() ? L"?" : it.name.substr(0, 1);
 }
@@ -1418,10 +1424,20 @@ static void DrawTile(Graphics& g, Item& it, int index)
         }
         else
         {
-            FontFamily family(L"Segoe UI Variable Text");
-            Font font(&family, 22 * s, FontStyleRegular, UnitPixel);
-            DrawText(g, InitialOf(it), font, RectF(iconX, iconY, iconSize, iconSize), Color(255, 255, 255, 255),
-                     StringAlignmentCenter);
+            if (it.type == L"settings")
+            {
+                FontFamily glyphFamily(L"Segoe MDL2 Assets");
+                Font glyph(&glyphFamily, 26 * s, FontStyleRegular, UnitPixel);
+                DrawGlyph(g, L"\uE713", glyph, RectF(iconX, iconY, iconSize, iconSize),
+                          Color(255, 255, 255, 255));
+            }
+            else
+            {
+                FontFamily family(L"Segoe UI Variable Text");
+                Font font(&family, 22 * s, FontStyleRegular, UnitPixel);
+                DrawText(g, InitialOf(it), font, RectF(iconX, iconY, iconSize, iconSize),
+                         Color(255, 255, 255, 255), StringAlignmentCenter);
+            }
         }
     }
 
@@ -2090,6 +2106,17 @@ static void BackOneLevel()
     Render();
 }
 
+static std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
+{
+    PWSTR raw = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &raw)) && raw)
+        out = raw;
+    if (raw)
+        CoTaskMemFree(raw);
+    return out;
+}
+
 static bool ResolveShortcut(const std::wstring& path, std::wstring& target, std::wstring& args)
 {
     IShellLinkW* link = nullptr;
@@ -2121,6 +2148,71 @@ static bool ResolveShortcut(const std::wstring& path, std::wstring& target, std:
     return ok;
 }
 
+static bool ResolveAumidExecutable(const std::wstring& aumid, std::wstring& exe)
+{
+    exe.clear();
+    if (aumid.empty()) return false;
+
+    if (aumid.size() > 2 && aumid[1] == L':' && (aumid[2] == L'\\' || aumid[2] == L'/'))
+    {
+        if (FileExists(aumid) || DirExists(aumid))
+        {
+            exe = aumid;
+            return true;
+        }
+        return false;
+    }
+
+    if (aumid[0] == L'{')
+    {
+        size_t close = aumid.find(L'}');
+        if (close != std::wstring::npos)
+        {
+            CLSID id{};
+            std::wstring idText = aumid.substr(0, close + 1);
+            if (SUCCEEDED(CLSIDFromString(idText.c_str(), &id)))
+            {
+                const KNOWNFOLDERID* folders[] = {
+                    &FOLDERID_System, &FOLDERID_SystemX86,
+                    &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86,
+                    &FOLDERID_Windows
+                };
+                for (const KNOWNFOLDERID* folder : folders)
+                {
+                    if (!IsEqualGUID(id, *folder)) continue;
+
+                    std::wstring rest = aumid.substr(close + 1);
+                    while (!rest.empty() && (rest.front() == L'\\' || rest.front() == L'/'))
+                        rest.erase(rest.begin());
+
+                    std::wstring base = KnownFolderPath(*folder);
+                    if (base.empty()) continue;
+
+                    std::wstring path = Join(base, rest);
+                    if (FileExists(path))
+                    {
+                        exe = path;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Windows Terminal: exe-алиас запускается с повышением.
+    if (Lower(aumid).rfind(L"microsoft.windowsterminal", 0) == 0)
+    {
+        std::wstring alias = Join(Join(KnownFolderPath(FOLDERID_LocalAppData),
+                                       L"Microsoft\\WindowsApps"), L"wt.exe");
+        if (FileExists(alias))
+        {
+            exe = alias;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool Launch(Item& it, bool elevated)
 {
     if (it.IsFolder())
@@ -2132,7 +2224,11 @@ static bool Launch(Item& it, bool elevated)
     HINSTANCE r = nullptr;
     const wchar_t* verb = elevated && it.CanElevate() ? L"runas" : L"open";
 
-    if (it.type == L"url")
+    if (it.type == L"settings")
+    {
+        r = ShellExecuteW(app.hwnd, L"open", it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    else if (it.type == L"url")
     {
         r = ShellExecuteW(app.hwnd, L"open", it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -2146,17 +2242,16 @@ static bool Launch(Item& it, bool elevated)
     {
         if (elevated)
         {
-            // Store/UWP поднять нельзя; вин32-AUMID иногда содержит путь.
-            if (it.aumid.size() > 2 && it.aumid[1] == L':' && FileExists(it.aumid))
+            std::wstring exe;
+            if (!ResolveAumidExecutable(it.aumid, exe))
             {
-                r = ShellExecuteW(app.hwnd, L"runas", it.aumid.c_str(), nullptr, nullptr,
-                                  SW_SHOWNORMAL);
-            }
-            else
-            {
-                SetStatus(L"Store-приложение нельзя запустить от администратора.", true);
+                SetStatus(L"Это приложение нельзя запустить от администратора.", true);
                 return false;
             }
+
+            std::wstring args = it.args;
+            r = ShellExecuteW(app.hwnd, L"runas", exe.c_str(),
+                              args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
         }
         else if (ActivateStoreApp(it.aumid, it.args))
         {
@@ -2219,6 +2314,196 @@ static void ActivateSelected(bool elevated)
         Launch(*app.visible[app.selected], elevated);
 }
 
+struct SettingsPage
+{
+    const wchar_t* name;
+    const wchar_t* uri;
+};
+
+static const SettingsPage kSettingsPages[] = {
+    { L"Дисплей", L"ms-settings:display" },
+    { L"Звук", L"ms-settings:sound" },
+    { L"Сеть и Интернет", L"ms-settings:network" },
+    { L"Wi-Fi", L"ms-settings:network-wifi" },
+    { L"VPN", L"ms-settings:network-vpn" },
+    { L"Прокси", L"ms-settings:network-proxy" },
+    { L"Мобильный хот-спот", L"ms-settings:network-mobilehotspot" },
+    { L"Bluetooth и устройства", L"ms-settings:bluetooth" },
+    { L"Принтеры и сканеры", L"ms-settings:printers" },
+    { L"Приложения", L"ms-settings:appsfeatures" },
+    { L"Установленные приложения", L"ms-settings:installed-apps" },
+    { L"Приложения по умолчанию", L"ms-settings:defaultapps" },
+    { L"Автозапуск", L"ms-settings:startupapps" },
+    { L"Обновление Windows", L"ms-settings:windowsupdate" },
+    { L"Безопасность Windows", L"ms-settings:windowsdefender" },
+    { L"Персонализация", L"ms-settings:personalization" },
+    { L"Фон", L"ms-settings:personalization-background" },
+    { L"Цвета", L"ms-settings:colors" },
+    { L"Темы", L"ms-settings:themes" },
+    { L"Экран блокировки", L"ms-settings:lockscreen" },
+    { L"Панель задач", L"ms-settings:taskbar" },
+    { L"Шрифты", L"ms-settings:fonts" },
+    { L"Дата и время", L"ms-settings:dateandtime" },
+    { L"Язык и регион", L"ms-settings:regionlanguage" },
+    { L"Игры", L"ms-settings:gaming-gamebar" },
+    { L"Специальные возможности", L"ms-settings:easeofaccess" },
+    { L"Конфиденциальность", L"ms-settings:privacy" },
+    { L"Камера", L"ms-settings:privacy-webcam" },
+    { L"Микрофон", L"ms-settings:privacy-microphone" },
+    { L"Расположение", L"ms-settings:privacy-location" },
+    { L"Учётные записи", L"ms-settings:yourinfo" },
+    { L"Параметры входа", L"ms-settings:signinoptions" },
+    { L"Семья", L"ms-settings:family-group" },
+    { L"Мышь", L"ms-settings:mousetouchpad" },
+    { L"Клавиатура", L"ms-settings:keyboard" },
+    { L"Перо и Windows Ink", L"ms-settings:pen" },
+    { L"Электропитание", L"ms-settings:powersleep" },
+    { L"Аккумулятор", L"ms-settings:batterysaver" },
+    { L"Память", L"ms-settings:storagesense" },
+    { L"Резервное копирование", L"ms-settings:backup" },
+    { L"Восстановление", L"ms-settings:recovery" },
+    { L"Активация", L"ms-settings:activation" },
+    { L"Устранение неполадок", L"ms-settings:troubleshoot" },
+    { L"О системе", L"ms-settings:about" },
+    { L"Для разработчиков", L"ms-settings:developers" },
+};
+
+static const GUID kDBGUID_SQL = {
+    0xc8b521fb, 0x5cf3, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d }
+};
+
+static bool SearchIndexFiles(const std::wstring& query, std::vector<Item>& out, int limit)
+{
+    out.clear();
+
+    IDataInitialize* init = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_MSDAINITIALIZE, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IDataInitialize, (void**)&init)) ||
+        !init)
+        return false;
+
+    IDBInitialize* db = nullptr;
+    HRESULT hr = init->GetDataSource(nullptr, CLSCTX_INPROC_SERVER,
+                                     L"Provider=Search.CollatorDSO;Extended Properties='Application=Windows';",
+                                     IID_IDBInitialize, (IUnknown**)&db);
+    init->Release();
+    if (FAILED(hr) || !db)
+        return false;
+
+    if (FAILED(db->Initialize()))
+    {
+        db->Release();
+        return false;
+    }
+
+    IDBCreateSession* createSession = nullptr;
+    IDBCreateCommand* createCommand = nullptr;
+    ICommandText* command = nullptr;
+    IRowset* rowset = nullptr;
+    IAccessor* accessor = nullptr;
+    HACCESSOR handle = DB_NULL_HACCESSOR;
+
+    do
+    {
+        if (FAILED(db->QueryInterface(IID_IDBCreateSession, (void**)&createSession)) || !createSession)
+            break;
+        if (FAILED(createSession->CreateSession(nullptr, IID_IDBCreateCommand, (IUnknown**)&createCommand)) ||
+            !createCommand)
+            break;
+        if (FAILED(createCommand->CreateCommand(nullptr, IID_ICommandText, (IUnknown**)&command)) || !command)
+            break;
+
+        std::wstring term;
+        for (wchar_t c : query)
+        {
+            term += c;
+            if (c == L'\'')
+                term += L'\'';
+        }
+
+        std::wstring sql = L"SELECT TOP " + std::to_wstring(limit) +
+                           L" System.ItemPathDisplay, System.ItemNameDisplay"
+                           L" FROM SYSTEMINDEX WHERE CONTAINS('\"";
+        sql += term;
+        sql += L"*\"')";
+
+        if (FAILED(command->SetCommandText(kDBGUID_SQL, sql.c_str())))
+            break;
+        if (FAILED(command->Execute(nullptr, IID_IRowset, nullptr, nullptr, (IUnknown**)&rowset)) || !rowset)
+            break;
+        if (FAILED(rowset->QueryInterface(IID_IAccessor, (void**)&accessor)) || !accessor)
+            break;
+
+        struct Row
+        {
+            DBLENGTH pathLen;
+            DWORD pathStatus;
+            wchar_t path[1024];
+            DBLENGTH nameLen;
+            DWORD nameStatus;
+            wchar_t name[260];
+        };
+
+        DBBINDING binds[2]{};
+        binds[0].iOrdinal = 1;
+        binds[0].obValue = offsetof(Row, path);
+        binds[0].obLength = offsetof(Row, pathLen);
+        binds[0].obStatus = offsetof(Row, pathStatus);
+        binds[0].cbMaxLen = sizeof(((Row*)0)->path);
+        binds[0].wType = DBTYPE_WSTR;
+        binds[0].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[0].eParamIO = DBPARAMIO_NOTPARAM;
+
+        binds[1].iOrdinal = 2;
+        binds[1].obValue = offsetof(Row, name);
+        binds[1].obLength = offsetof(Row, nameLen);
+        binds[1].obStatus = offsetof(Row, nameStatus);
+        binds[1].cbMaxLen = sizeof(((Row*)0)->name);
+        binds[1].wType = DBTYPE_WSTR;
+        binds[1].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[1].eParamIO = DBPARAMIO_NOTPARAM;
+
+        DBBINDSTATUS bindStatus[2]{};
+        if (FAILED(accessor->CreateAccessor(DBACCESSOR_ROWDATA, 2, binds, sizeof(Row), &handle, bindStatus)))
+            break;
+
+        while (true)
+        {
+            HROW* rows = nullptr;
+            DBCOUNTITEM obtained = 0;
+            HRESULT next = rowset->GetNextRows(DB_NULL_HCHAPTER, 0, 1, &obtained, &rows);
+            if (next == DB_S_ENDOFROWSET || FAILED(next) || !rows || obtained == 0)
+                break;
+
+            Row data{};
+            if (SUCCEEDED(rowset->GetData(rows[0], handle, &data)))
+            {
+                std::wstring path = data.path;
+                if (!path.empty())
+                {
+                    Item it;
+                    it.type = L"app";
+                    it.path = path;
+                    it.name = data.name[0] ? data.name : FileNameOf(path);
+                    out.push_back(std::move(it));
+                }
+            }
+            rowset->ReleaseRows(1, rows, nullptr, nullptr, nullptr);
+        }
+    } while (false);
+
+    if (accessor && handle != DB_NULL_HACCESSOR)
+        accessor->ReleaseAccessor(handle, nullptr);
+    if (accessor) accessor->Release();
+    if (rowset) rowset->Release();
+    if (command) command->Release();
+    if (createCommand) createCommand->Release();
+    if (createSession) createSession->Release();
+    db->Release();
+
+    return !out.empty();
+}
+
 static void UpdateSearch()
 {
     app.scrollRow = 0;
@@ -2233,11 +2518,98 @@ static void UpdateSearch()
     }
 
     std::vector<Item*> results;
+    bool wasSearching = app.searchMode;
     CollectMatches(app.config.items, app.query, results);
+
+    app.searchStorage.clear();
+
+    std::vector<std::wstring> seenNames;
+    std::vector<std::wstring> seenRefs;
+    seenNames.reserve(80);
+    seenRefs.reserve(80);
+
+    for (auto* item : results)
+    {
+        seenNames.push_back(Lower(item->name));
+        std::wstring ref = item->aumid.empty() ? item->path : item->aumid;
+        if (!ref.empty())
+            seenRefs.push_back(Lower(ref));
+    }
+
+    auto addResult = [&](Item&& item)
+    {
+        std::wstring name = Lower(item.name);
+        for (const auto& seen : seenNames)
+        {
+            if (seen == name)
+                return;
+        }
+
+        std::wstring ref = item.aumid.empty() ? item.path : item.aumid;
+        if (!ref.empty())
+        {
+            ref = Lower(ref);
+            for (const auto& seen : seenRefs)
+            {
+                if (seen == ref)
+                    return;
+            }
+            seenRefs.push_back(ref);
+        }
+
+        seenNames.push_back(std::move(name));
+        app.searchStorage.push_back(std::move(item));
+        results.push_back(&app.searchStorage.back());
+    };
+
+    std::wstring query = Lower(app.query);
+
+    for (const auto& entry : LoadStoreApps())
+    {
+        if (results.size() >= 45) break;
+        if (Lower(entry.name).find(query) == std::wstring::npos) continue;
+
+        Item it;
+        it.type = L"aumid";
+        it.name = entry.name;
+        it.aumid = entry.aumid;
+        addResult(std::move(it));
+    }
+
+    for (const auto& page : kSettingsPages)
+    {
+        if (results.size() >= 55) break;
+        if (Lower(page.name).find(query) == std::wstring::npos) continue;
+
+        Item it;
+        it.type = L"settings";
+        it.name = page.name;
+        it.target = page.uri;
+        addResult(std::move(it));
+    }
+
+    if (app.query.size() >= 2)
+    {
+        std::vector<Item> files;
+        if (SearchIndexFiles(app.query, files, 12))
+        {
+            for (auto& file : files)
+            {
+                if (results.size() >= 65) break;
+                addResult(std::move(file));
+            }
+        }
+    }
+
     app.searchMode = true;
     app.visible = results;
     app.selected = results.empty() ? -1 : 0;
     app.hover = -1;
+
+    // Окно поиска — фиксированный размер, чтобы не прыгало при каждом символе.
+    if (!wasSearching)
+        ApplyLayout(24, false);
+
     Render();
 }
 
@@ -2335,17 +2707,6 @@ static void AddPaths(const std::vector<std::wstring>& paths)
 // ---------------------------------------------------------------------------
 // Импорт из меню «Пуск»
 // ---------------------------------------------------------------------------
-static std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
-{
-    PWSTR raw = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &raw)) && raw)
-        out = raw;
-    if (raw)
-        CoTaskMemFree(raw);
-    return out;
-}
-
 static std::vector<unsigned char> ReadFileBytes(const std::wstring& path)
 {
     std::vector<unsigned char> data;
@@ -3938,7 +4299,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.0.9";
+static const wchar_t* kAppVersion = L"1.1.0";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
