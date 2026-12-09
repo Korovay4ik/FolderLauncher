@@ -11,6 +11,7 @@
 #include <wincodec.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#include <wtsapi32.h>
 #include <oledb.h>
 #include <oledberr.h>
 #include <msdasc.h>
@@ -329,6 +330,9 @@ struct Config
 {
     std::wstring hotkey = L"Alt+Space";
     std::wstring position = L"center";
+    int iconSize = 62;
+    int tileWidth = 126;
+    int tileHeight = 124;
     bool startWithWindows = false;
     bool autoUpdate = true;
     bool winKey = false;
@@ -408,6 +412,17 @@ static Config ParseConfig(const std::wstring& text)
         if (cfg.position != L"center" && cfg.position != L"top" && cfg.position != L"bottom" &&
             cfg.position != L"left" && cfg.position != L"right")
             cfg.position = L"center";
+
+        auto readInt = [&](const char* key, int fallback, int minimum, int maximum)
+        {
+            int value = fallback;
+            if (j.contains(key) && j[key].is_number_integer())
+                value = j[key].get<int>();
+            return std::clamp(value, minimum, maximum);
+        };
+        cfg.iconSize = readInt("iconSize", 62, 32, 96);
+        cfg.tileWidth = readInt("tileWidth", 126, 96, 200);
+        cfg.tileHeight = readInt("tileHeight", 124, 96, 200);
         if (j.contains("startWithWindows") && j["startWithWindows"].is_boolean())
             cfg.startWithWindows = j["startWithWindows"].get<bool>();
         if (j.contains("autoUpdate") && j["autoUpdate"].is_boolean())
@@ -461,6 +476,9 @@ static void SaveConfig(const Config& cfg)
     json j;
     j["hotkey"] = Narrow(cfg.hotkey);
     j["position"] = Narrow(cfg.position);
+    j["iconSize"] = cfg.iconSize;
+    j["tileWidth"] = cfg.tileWidth;
+    j["tileHeight"] = cfg.tileHeight;
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
     j["winKey"] = cfg.winKey;
@@ -1213,6 +1231,21 @@ static void CollectMatches(std::vector<Item>& items, const std::wstring& q, std:
 // ---------------------------------------------------------------------------
 // Layout
 // ---------------------------------------------------------------------------
+static int IconSizeDip()
+{
+    return std::clamp(app.config.iconSize, 32, 96);
+}
+
+static int TileWidthDip()
+{
+    return std::max(std::clamp(app.config.tileWidth, 96, 200), IconSizeDip() + 28);
+}
+
+static int TileHeightDip()
+{
+    return std::max(std::clamp(app.config.tileHeight, 96, 200), IconSizeDip() + 44);
+}
+
 static Layout ComputeLayout(int count, bool folderHeader)
 {
     Layout l;
@@ -1226,9 +1259,9 @@ static Layout ComputeLayout(int count, bool folderHeader)
         for (int c = 1; c <= 8; ++c)
         {
             int rows = (int)std::ceil(count / (double)c);
-            int w = std::max(620, c * 128 + 96);
+            int w = std::max(620, c * (TileWidthDip() + 2) + 96);
             if (w > 1120) continue;
-            int h = 56 + 66 + (folderHeader ? 48 : 0) + rows * 124 + 16;
+            int h = 56 + 66 + (folderHeader ? 48 : 0) + rows * TileHeightDip() + 16;
             if (h > 700) continue;
             double aspect = (double)w / h;
             double score = std::abs(aspect - 1.45) + (rows * c - count) * 0.08;
@@ -1245,16 +1278,17 @@ static Layout ComputeLayout(int count, bool folderHeader)
         {
             l.columns = 8;
             l.rows = (int)std::ceil(count / 8.0);
-            l.widthDip = 1120;
-            l.heightDip = std::min(700, 56 + 66 + (folderHeader ? 48 : 0) + l.rows * 124 + 16);
+            l.widthDip = 8 * (TileWidthDip() + 2) + 96;
+            l.heightDip = std::min(700, 56 + 66 + (folderHeader ? 48 : 0) +
+                                            l.rows * TileHeightDip() + 16);
         }
     }
     if (l.columns <= 0) l.columns = 4;
     l.rows = std::max(1, (int)std::ceil(count / (double)l.columns));
     if (count <= 8)
     {
-        l.widthDip = std::max(620, l.columns * 128 + 96);
-        l.heightDip = 56 + 66 + (folderHeader ? 48 : 0) + l.rows * 124 + 16;
+        l.widthDip = std::max(620, l.columns * (TileWidthDip() + 2) + 96);
+        l.heightDip = 56 + 66 + (folderHeader ? 48 : 0) + l.rows * TileHeightDip() + 16;
     }
 
     l.heightDip += DockHeightDip(l.widthDip);
@@ -1437,7 +1471,7 @@ static void DrawTile(Graphics& g, Item& it, int index)
     if (selected)
         StrokeRounded(g, RectF(tile.X + 2 * s, tile.Y + 2 * s, tile.Width - 4 * s, tile.Height - 4 * s), 16 * s, Accent(), 2 * s);
 
-    float iconSize = 62 * s;
+    float iconSize = IconSizeDip() * s;
     float iconX = tile.X + (tile.Width - iconSize) / 2;
     float iconY = tile.Y + 10 * s;
 
@@ -1505,12 +1539,13 @@ static void DrawTile(Graphics& g, Item& it, int index)
 
     FontFamily family(L"Segoe UI Variable Text");
     Font label(&family, 12.5f * s, FontStyleRegular, UnitPixel);
-    DrawText(g, it.name, label, RectF(tile.X, tile.Y + 78 * s, tile.Width, 20 * s), TextColor(),
+    DrawText(g, it.name, label, RectF(tile.X, tile.Y + 10 * s + iconSize + 4 * s, tile.Width, 20 * s),
+             TextColor(),
              StringAlignmentCenter);
 
     if (app.dragging && app.dropIntoFolder && index == app.dropFolderIndex)
     {
-        float size = 62 * s;
+        float size = IconSizeDip() * s;
         float ix = tile.X + (tile.Width - size) / 2;
         float iy = tile.Y + 10 * s;
         StrokeRounded(g, RectF(ix - 2 * s, iy - 2 * s, size + 4 * s, size + 4 * s), 16 * s,
@@ -1631,7 +1666,7 @@ static void DrawDragGhost(Graphics& g)
         return;
 
     float s = app.scale;
-    float w = 62 * s;
+    float w = IconSizeDip() * s;
     float x = app.dragPos.x - w / 2;
     float y = app.dragPos.y - w / 2;
 
@@ -1801,11 +1836,11 @@ static void DrawContent(Graphics& g)
     int columns = app.layout.columns;
     if (app.searchMode)
     {
-        columns = std::max(1, (int)((app.width - 96 * s) / (126 * s)));
+        columns = std::max(1, (int)((app.width - 96 * s) / (TileWidthDip() * s)));
     }
     int count = (int)app.visible.size();
-    float tileW = 126 * s;
-    float tileH = 124 * s;
+    float tileW = TileWidthDip() * s;
+    float tileH = TileHeightDip() * s;
     float startX = (app.width - columns * tileW) / 2.0f;
     float startY = top + 4 * s;
 
@@ -2686,7 +2721,7 @@ static void MoveSelection(int dx, int dy)
     }
     int columns = app.layout.columns;
     if (app.searchMode)
-        columns = std::max(1, (int)((app.width - 96 * app.scale) / (126 * app.scale)));
+        columns = std::max(1, (int)((app.width - 96 * app.scale) / (TileWidthDip() * app.scale)));
     int next = app.selected + dx + dy * columns;
     if (next < 0) next = 0;
     if (next >= (int)app.visible.size()) next = (int)app.visible.size() - 1;
@@ -3462,6 +3497,7 @@ static bool TryRegisterHotkey(const std::wstring& text);
 static void InitHotkey();
 static void SetWinKeyHook(bool enabled);
 static void OpenSettings();
+static void OpenAppearance();
 static void OpenStartMenuImport();
 static void RenameItem(Item* item);
 static void DeleteItem(Item* item);
@@ -4362,7 +4398,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.1";
+static const wchar_t* kAppVersion = L"1.1.2";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -4630,6 +4666,239 @@ static void StartAutoUpdateCheck()
     }).detach();
 }
 
+struct AppearanceOverlay : Overlay
+{
+    int iconSize = 62;
+    int tileWidth = 126;
+    int tileHeight = 124;
+
+    RECT minusRects[3]{};
+    RECT plusRects[3]{};
+    RECT resetRect{}, cancelRect{}, doneRect{};
+    float contentX = 0, contentW = 0;
+    float titleY = 0, subtitleY = 0, rowY[3]{}, hintY = 0, footerY = 0;
+    int hintLines = 0;
+
+    void Build()
+    {
+        float s = app.scale;
+        int W = (int)std::lround(480 * s);
+        contentX = 46 * s;
+        contentW = W - contentX * 2;
+
+        FontFamily family(L"Segoe UI Variable Text");
+        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        std::wstring hint = L"Плитка не может быть меньше иконки. Изменения применяются сразу.";
+        hintLines = (int)WrapText(hint, small, contentW).size();
+
+        float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
+        titleY = outer + innerTop;
+        subtitleY = titleY + 26 * s + 2 * s;
+
+        float y = subtitleY + 18 * s + 20 * s;
+        for (int i = 0; i < 3; ++i)
+        {
+            rowY[i] = y;
+            y += 40 * s + 8 * s;
+        }
+
+        hintY = y + 6 * s;
+        footerY = hintY + hintLines * 16 * s + 20 * s;
+
+        Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
+        float doneW = std::max(92 * s, MeasureTextWidth(L"Готово", btn) + 30 * s);
+        float cancelW = std::max(84 * s, MeasureTextWidth(L"Отмена", btn) + 30 * s);
+        float resetW = std::max(96 * s, MeasureTextWidth(L"Сбросить", btn) + 30 * s);
+        float bx = W - outer - 24 * s;
+        doneRect = { (LONG)(bx - doneW), (LONG)footerY, (LONG)bx, (LONG)(footerY + 38 * s) };
+        cancelRect = { (LONG)(bx - doneW - 8 * s - cancelW), (LONG)footerY,
+                       (LONG)(bx - doneW - 8 * s), (LONG)(footerY + 38 * s) };
+        resetRect = { (LONG)contentX, (LONG)footerY, (LONG)(contentX + resetW),
+                      (LONG)(footerY + 38 * s) };
+
+        for (int i = 0; i < 3; ++i)
+        {
+            minusRects[i] = { (LONG)(contentX + contentW - 150 * s), (LONG)rowY[i],
+                              (LONG)(contentX + contentW - 116 * s), (LONG)(rowY[i] + 34 * s) };
+            plusRects[i] = { (LONG)(contentX + contentW - 34 * s), (LONG)rowY[i],
+                             (LONG)(contentX + contentW), (LONG)(rowY[i] + 34 * s) };
+        }
+
+        width = W;
+        height = (int)std::lround(footerY + 38 * s + innerBottom + outer);
+    }
+
+    void DrawStepper(Graphics& g, int index, const wchar_t* label, int value, bool canPlus)
+    {
+        float s = app.scale;
+        FontFamily family(L"Segoe UI Variable Text");
+        Font labelFont(&family, 13 * s, FontStyleRegular, UnitPixel);
+        Font valueFont(&family, 14 * s, FontStyleBold, UnitPixel);
+        Font glyph(&family, 16 * s, FontStyleBold, UnitPixel);
+
+        DrawText(g, label, labelFont,
+                 RectF(contentX, rowY[index] + 7 * s, contentW - 160 * s, 24 * s), TextColor());
+
+        RectF minus((REAL)minusRects[index].left, (REAL)minusRects[index].top,
+                    (REAL)(minusRects[index].right - minusRects[index].left),
+                    (REAL)(minusRects[index].bottom - minusRects[index].top));
+        RectF plus((REAL)plusRects[index].left, (REAL)plusRects[index].top,
+                   (REAL)(plusRects[index].right - plusRects[index].left),
+                   (REAL)(plusRects[index].bottom - plusRects[index].top));
+
+        FillRounded(g, minus, 8 * s, Color(18, 255, 255, 255));
+        StrokeRounded(g, minus, 8 * s, hover == 100 + index ? Accent() : Color(40, 255, 255, 255), 1.0f);
+        DrawText(g, L"−", glyph, minus, TextColor(), StringAlignmentCenter);
+
+        FillRounded(g, plus, 8 * s, Color(18, 255, 255, 255));
+        StrokeRounded(g, plus, 8 * s, canPlus ? (hover == 103 + index ? Accent() : Color(40, 255, 255, 255))
+                                             : Color(20, 255, 255, 255), 1.0f);
+        DrawText(g, L"+", glyph, plus, canPlus ? TextColor() : Dim(), StringAlignmentCenter);
+
+        DrawText(g, std::to_wstring(value), valueFont,
+                 RectF(minus.GetRight() + 4 * s, rowY[index] + 7 * s,
+                       plus.X - minus.GetRight() - 8 * s, 24 * s),
+                 TextColor(), StringAlignmentCenter);
+    }
+
+    void Draw(Graphics& g) override
+    {
+        float s = app.scale;
+        PaintOverlayPanel(g, width, height, 18 * s, 22 * s);
+
+        FontFamily family(L"Segoe UI Variable Text");
+        FontFamily displayFamily(L"Segoe UI Variable Display");
+        Font title(&displayFamily, 20 * s, FontStyleBold, UnitPixel);
+        Font subtitle(&family, 12.5f * s, FontStyleRegular, UnitPixel);
+        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
+        Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
+
+        DrawText(g, L"Оформление", title, RectF(contentX, titleY, contentW, 26 * s), TextColor());
+        DrawText(g, L"Размеры иконок и плиток", subtitle,
+                 RectF(contentX, subtitleY, contentW, 18 * s), Muted());
+
+        DrawStepper(g, 0, L"Размер иконок", iconSize, true);
+        DrawStepper(g, 1, L"Ширина плитки", tileWidth, true);
+        DrawStepper(g, 2, L"Высота плитки", tileHeight, true);
+
+        std::wstring hint = L"Плитка не может быть меньше иконки. Изменения применяются сразу.";
+        auto wrapped = WrapText(hint, small, contentW);
+        for (size_t i = 0; i < wrapped.size(); ++i)
+            DrawText(g, wrapped[i], small,
+                     RectF(contentX, hintY + i * 16 * s, contentW, 16 * s), Dim());
+
+        DrawGhostButton(g, RectF((REAL)resetRect.left, (REAL)resetRect.top,
+                                 (REAL)(resetRect.right - resetRect.left),
+                                 (REAL)(resetRect.bottom - resetRect.top)),
+                        L"Сбросить", btn, hover == 106);
+        DrawGhostButton(g, RectF((REAL)cancelRect.left, (REAL)cancelRect.top,
+                                 (REAL)(cancelRect.right - cancelRect.left),
+                                 (REAL)(cancelRect.bottom - cancelRect.top)),
+                        L"Отмена", btn, hover == 107);
+        DrawPrimaryButton(g, RectF((REAL)doneRect.left, (REAL)doneRect.top,
+                                   (REAL)(doneRect.right - doneRect.left),
+                                   (REAL)(doneRect.bottom - doneRect.top)),
+                          L"Готово", btn, hover == 108);
+    }
+
+    bool In(RECT r, int x, int y) const
+    {
+        return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    }
+
+    void OnMove(int x, int y) override
+    {
+        int h = -1;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (In(minusRects[i], x, y)) h = 100 + i;
+            else if (In(plusRects[i], x, y)) h = 103 + i;
+        }
+        if (In(resetRect, x, y)) h = 106;
+        else if (In(cancelRect, x, y)) h = 107;
+        else if (In(doneRect, x, y)) h = 108;
+
+        if (h != hover)
+        {
+            hover = h;
+            Paint();
+        }
+    }
+
+    void OnClick(int x, int y) override
+    {
+        if (x < 0 || y < 0 || x >= width || y >= height)
+        {
+            Close();
+            return;
+        }
+
+        for (int i = 0; i < 3; ++i)
+        {
+            if (In(minusRects[i], x, y)) { Step(i, -1); return; }
+            if (In(plusRects[i], x, y)) { Step(i, +1); return; }
+        }
+
+        if (In(resetRect, x, y))
+        {
+            iconSize = 62;
+            tileWidth = 126;
+            tileHeight = 124;
+            Paint();
+            return;
+        }
+        if (In(cancelRect, x, y)) { Close(); return; }
+        if (In(doneRect, x, y))
+        {
+            app.config.iconSize = iconSize;
+            app.config.tileWidth = tileWidth;
+            app.config.tileHeight = tileHeight;
+            SaveConfig(app.config);
+            RefreshState();
+            Close();
+        }
+    }
+
+    void Step(int index, int delta)
+    {
+        if (index == 0)
+        {
+            iconSize = std::clamp(iconSize + delta * 4, 32, 96);
+            tileWidth = std::max(tileWidth, iconSize + 28);
+            tileHeight = std::max(tileHeight, iconSize + 44);
+        }
+        else if (index == 1)
+        {
+            tileWidth = std::clamp(tileWidth + delta * 6, std::max(96, iconSize + 28), 200);
+        }
+        else
+        {
+            tileHeight = std::clamp(tileHeight + delta * 6, std::max(96, iconSize + 44), 200);
+        }
+        Paint();
+    }
+};
+
+static void OpenAppearance()
+{
+    AppearanceOverlay dlg;
+    dlg.iconSize = IconSizeDip();
+    dlg.tileWidth = TileWidthDip();
+    dlg.tileHeight = TileHeightDip();
+    dlg.Build();
+
+    RECT orc{};
+    GetWindowRect(app.hwnd, &orc);
+    int x = orc.left + ((orc.right - orc.left) - dlg.width) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
+    ClampToWorkArea(x, y, dlg.width, dlg.height);
+
+    if (!dlg.Create(dlg.width, dlg.height, x, y))
+        return;
+
+    dlg.ShowModal();
+}
+
 struct SettingsOverlay : Overlay
 {
     TextEditor hotkey;
@@ -4646,9 +4915,10 @@ struct SettingsOverlay : Overlay
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     RECT winKeyBoxRect{}, winKeyRowRect{};
     RECT posRects[5]{};
+    RECT appearanceRect{};
     float contentX = 0, contentW = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
-    float posLabelY = 0, posY = 0;
+    float posLabelY = 0, posY = 0, appearanceLabelY = 0, appearanceY = 0;
     float importLabelY = 0, importHintY = 0;
     float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
@@ -4682,7 +4952,9 @@ struct SettingsOverlay : Overlay
         winKeyY = checkY + 20 * s + 10 * s;
         posLabelY = winKeyY + 20 * s + 22 * s;
         posY = posLabelY + 18 * s + 8 * s;
-        importLabelY = posY + 38 * s + 22 * s;
+        appearanceLabelY = posY + 38 * s + 22 * s;
+        appearanceY = appearanceLabelY + 18 * s + 9 * s;
+        importLabelY = appearanceY + 38 * s + 22 * s;
         float importY = importLabelY + 18 * s + 9 * s;
         importHintY = importY + 38 * s + 7 * s;
         updateLabelY = importHintY + importHintLines * 16 * s + 22 * s;
@@ -4726,6 +4998,10 @@ struct SettingsOverlay : Overlay
                                 (LONG)(posY + 38 * s) };
             }
         }
+
+        float appearanceW = MeasureTextWidth(L"Размер иконок и плиток…", btnFont) + 34 * s;
+        appearanceRect = { (LONG)contentX, (LONG)appearanceY, (LONG)(contentX + appearanceW),
+                           (LONG)(appearanceY + 38 * s) };
 
         updateBoxRect = { (LONG)contentX, (LONG)updateCheckY, (LONG)(contentX + 18 * s),
                           (LONG)(updateCheckY + 18 * s) };
@@ -4836,6 +5112,13 @@ struct SettingsOverlay : Overlay
             }
         }
 
+        DrawText(g, L"Оформление", labelFont,
+                 RectF(contentX, appearanceLabelY, contentW, 18 * s), TextColor());
+        DrawGhostButton(g, RectF((REAL)appearanceRect.left, (REAL)appearanceRect.top,
+                                 (REAL)(appearanceRect.right - appearanceRect.left),
+                                 (REAL)(appearanceRect.bottom - appearanceRect.top)),
+                        L"Размер иконок и плиток…", btnFont, hover == 106);
+
         DrawText(g, L"Меню «Пуск»", labelFont,
                  RectF(contentX, importLabelY, contentW, 18 * s), TextColor());
 
@@ -4943,6 +5226,7 @@ struct SettingsOverlay : Overlay
         else if (In(saveRect, x, y)) h = 103;
         else if (In(importRect, x, y)) h = 104;
         else if (In(checkUpdateRect, x, y)) h = 105;
+        else if (In(appearanceRect, x, y)) h = 106;
         else
         {
             for (int i = 0; i < 5; ++i)
@@ -4982,6 +5266,17 @@ struct SettingsOverlay : Overlay
         }
         if (In(updateRowRect, x, y)) { autoUpdate = !autoUpdate; Paint(); return; }
         if (In(checkUpdateRect, x, y)) { RunUpdateCheck(); return; }
+        if (In(appearanceRect, x, y))
+        {
+            OpenAppearance();
+            if (hwnd)
+            {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                Paint();
+            }
+            return;
+        }
         if (In(importRect, x, y))
         {
             OpenStartMenuImport();
@@ -5940,6 +6235,28 @@ static void SuspendNow()
         fn(FALSE, FALSE, FALSE);
 }
 
+static void SwitchUserNow()
+{
+    if (WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE))
+        return;
+
+    wchar_t systemDir[MAX_PATH]{};
+    GetSystemDirectoryW(systemDir, MAX_PATH);
+    std::wstring exe = Join(systemDir, L"tsdiscon.exe");
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, nullptr, &startup, &process))
+    {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 static void ShowPowerMenu(POINT pt)
 {
     std::vector<MenuEntry> entries;
@@ -5948,9 +6265,7 @@ static void ShowPowerMenu(POINT pt)
         ShellExecuteW(nullptr, L"open", L"ms-settings:signinoptions", nullptr, nullptr, SW_SHOWNORMAL);
     } });
     entries.push_back({ L"", true });
-    entries.push_back({ L"Переключить пользователя", false, false, false, [] {
-        ShellExecuteW(nullptr, L"open", L"tsdiscon.exe", nullptr, nullptr, SW_SHOWNORMAL);
-    } });
+    entries.push_back({ L"Переключить пользователя", false, false, false, [] { SwitchUserNow(); } });
     entries.push_back({ L"Выход", false, false, false, [] {
         ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/l", nullptr, SW_HIDE);
     } });
@@ -6510,7 +6825,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 {
                     RECT tr = app.tileRects[hoverTile];
                     float s = app.scale;
-                    float size = 62 * s;
+                    float size = IconSizeDip() * s;
                     float ix = tr.left + ((tr.right - tr.left) - size) / 2;
                     float iy = tr.top + 10 * s;
                     if (x >= ix && x < ix + size && y >= iy && y < iy + size)
@@ -6624,7 +6939,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int count = (int)app.visible.size();
         int columns = app.layout.columns;
         if (app.searchMode)
-            columns = std::max(1, (int)((app.width - 96 * app.scale) / (126 * app.scale)));
+            columns = std::max(1, (int)((app.width - 96 * app.scale) / (TileWidthDip() * app.scale)));
         int rows = columns > 0 ? (count + columns - 1) / columns : 0;
         if (rows > app.visibleRows)
         {

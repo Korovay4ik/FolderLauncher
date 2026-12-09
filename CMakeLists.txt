@@ -13,7 +13,7 @@ target_compile_definitions(FolderLauncher PRIVATE
 target_include_directories(FolderLauncher PRIVATE third_party)
 
 target_link_libraries(FolderLauncher PRIVATE
-    gdiplus windowscodecs d2d1 dwrite shell32 shlwapi ole32 comctl32 dwmapi user32 gdi32 advapi32 uuid bcrypt winhttp)
+    gdiplus windowscodecs d2d1 dwrite shell32 shlwapi ole32 comctl32 dwmapi user32 gdi32 advapi32 uuid bcrypt winhttp wtsapi32)
 
 target_link_options(FolderLauncher PRIVATE
     -municode -static -static-libgcc -static-libstdc++)
