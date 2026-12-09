@@ -42,6 +42,7 @@ static const wchar_t* kWindowTitle = L"FolderLauncher";
 #define IDI_APP 101
 static const int WM_APP_TRAY = WM_APP + 1;
 static const int WM_APP_SHOW = WM_APP + 2;
+static const int WM_APP_WINKEY = WM_APP + 3;
 static const UINT_PTR TIMER_UI = 1;
 static const UINT_PTR TIMER_DRAG = 2;
 static const int HOTKEY_ID = 0x4C32;
@@ -325,6 +326,7 @@ struct Config
     std::wstring hotkey = L"Alt+Space";
     bool startWithWindows = false;
     bool autoUpdate = true;
+    bool winKey = false;
     std::vector<Item> items;
 };
 
@@ -401,6 +403,8 @@ static Config ParseConfig(const std::wstring& text)
             cfg.startWithWindows = j["startWithWindows"].get<bool>();
         if (j.contains("autoUpdate") && j["autoUpdate"].is_boolean())
             cfg.autoUpdate = j["autoUpdate"].get<bool>();
+        if (j.contains("winKey") && j["winKey"].is_boolean())
+            cfg.winKey = j["winKey"].get<bool>();
         if (j.contains("items") && j["items"].is_array())
         {
             for (const auto& x : j["items"])
@@ -449,6 +453,7 @@ static void SaveConfig(const Config& cfg)
     j["hotkey"] = Narrow(cfg.hotkey);
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
+    j["winKey"] = cfg.winKey;
     j["items"] = json::array();
     for (const auto& it : cfg.items)
         j["items"].push_back(SaveItem(it));
@@ -2961,6 +2966,7 @@ static void SetAutoStart(bool enabled);
 static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk);
 static bool TryRegisterHotkey(const std::wstring& text);
 static void InitHotkey();
+static void SetWinKeyHook(bool enabled);
 static void OpenSettings();
 static void OpenStartMenuImport();
 static void RenameItem(Item* item);
@@ -3861,7 +3867,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.0.7";
+static const wchar_t* kAppVersion = L"1.0.8";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -4134,6 +4140,7 @@ struct SettingsOverlay : Overlay
     TextEditor hotkey;
     bool autostart = false;
     bool autoUpdate = true;
+    bool winKey = false;
     bool hotkeyFocused = true;
     std::wstring error;
     std::wstring updateStatus;
@@ -4141,8 +4148,9 @@ struct SettingsOverlay : Overlay
     RECT hotkeyRect{}, checkBoxRect{}, checkRowRect{}, openRect{}, pathRect{};
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
+    RECT winKeyBoxRect{}, winKeyRowRect{};
     float contentX = 0, contentW = 0;
-    float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0;
+    float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
     float importLabelY = 0, importHintY = 0;
     float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
@@ -4173,7 +4181,8 @@ struct SettingsOverlay : Overlay
         float fieldY = hotkeyLabelY + 18 * s + 9 * s;
         hintY = fieldY + 40 * s + 7 * s;
         checkY = hintY + hintLines * 16 * s + 20 * s;
-        importLabelY = checkY + 20 * s + 24 * s;
+        winKeyY = checkY + 20 * s + 10 * s;
+        importLabelY = winKeyY + 20 * s + 24 * s;
         float importY = importLabelY + 18 * s + 9 * s;
         importHintY = importY + 38 * s + 7 * s;
         updateLabelY = importHintY + importHintLines * 16 * s + 22 * s;
@@ -4201,6 +4210,11 @@ struct SettingsOverlay : Overlay
         checkBoxRect = { (LONG)contentX, (LONG)checkY, (LONG)(contentX + 18 * s), (LONG)(checkY + 18 * s) };
         checkRowRect = { (LONG)contentX, (LONG)(checkY - 2 * s), (LONG)(contentX + contentW),
                          (LONG)(checkY + 20 * s) };
+
+        winKeyBoxRect = { (LONG)contentX, (LONG)winKeyY, (LONG)(contentX + 18 * s),
+                          (LONG)(winKeyY + 18 * s) };
+        winKeyRowRect = { (LONG)contentX, (LONG)(winKeyY - 2 * s), (LONG)(contentX + contentW),
+                          (LONG)(winKeyY + 20 * s) };
 
         updateBoxRect = { (LONG)contentX, (LONG)updateCheckY, (LONG)(contentX + 18 * s),
                           (LONG)(updateCheckY + 18 * s) };
@@ -4278,6 +4292,18 @@ struct SettingsOverlay : Overlay
                       RectF(box.X, box.Y, box.Width, box.Height), Accent());
         DrawText(g, L"Запускать вместе с Windows", inputFont,
                  RectF(box.GetRight() + 10 * s, checkY - 2 * s, contentW - 30 * s, 22 * s), TextColor());
+
+        RectF winBox((REAL)winKeyBoxRect.left, (REAL)winKeyBoxRect.top,
+                     (REAL)(winKeyBoxRect.right - winKeyBoxRect.left),
+                     (REAL)(winKeyBoxRect.bottom - winKeyBoxRect.top));
+        FillRounded(g, winBox, 5 * s, winKey ? Color(46, 142, 160, 255) : Color(20, 255, 255, 255));
+        StrokeRounded(g, winBox, 5 * s, winKey ? Accent() : Color(51, 255, 255, 255), 1.0f);
+        if (winKey)
+            DrawGlyph(g, L"\uE73E", closeGlyph,
+                      RectF(winBox.X, winBox.Y, winBox.Width, winBox.Height), Accent());
+        DrawText(g, L"Перехватывать клавишу Win", inputFont,
+                 RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, contentW - 30 * s, 22 * s),
+                 TextColor());
 
         DrawText(g, L"Меню «Пуск»", labelFont,
                  RectF(contentX, importLabelY, contentW, 18 * s), TextColor());
@@ -4403,6 +4429,7 @@ struct SettingsOverlay : Overlay
             return;
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
+        if (In(winKeyRowRect, x, y)) { winKey = !winKey; Paint(); return; }
         if (In(updateRowRect, x, y)) { autoUpdate = !autoUpdate; Paint(); return; }
         if (In(checkUpdateRect, x, y)) { RunUpdateCheck(); return; }
         if (In(importRect, x, y))
@@ -4559,6 +4586,8 @@ struct SettingsOverlay : Overlay
         app.config.hotkey = value;
         app.config.startWithWindows = autostart;
         app.config.autoUpdate = autoUpdate;
+        app.config.winKey = winKey;
+        SetWinKeyHook(winKey);
         SaveConfig(app.config);
         Close();
     }
@@ -4571,6 +4600,7 @@ static void OpenSettings()
     dlg.hotkeyFocused = true;
     dlg.autostart = app.config.startWithWindows;
     dlg.autoUpdate = app.config.autoUpdate;
+    dlg.winKey = app.config.winKey;
     dlg.updateStatus = L"Версия " + std::wstring(kAppVersion);
     dlg.Build();
 
@@ -5178,6 +5208,20 @@ static void RenameItem(Item* item)
     SetStatus(L"Переименовано.");
 }
 
+static std::wstring ItemLocation(const Item& item)
+{
+    if (!item.path.empty() && (FileExists(item.path) || DirExists(item.path)))
+        return item.path;
+
+    if (item.type == L"command")
+    {
+        std::wstring resolved = ResolveCommand(item.command);
+        if (!resolved.empty() && (FileExists(resolved) || DirExists(resolved)))
+            return resolved;
+    }
+    return {};
+}
+
 static void ShowItemMenu(Item* item, POINT pt)
 {
     if (!item)
@@ -5197,6 +5241,16 @@ static void ShowItemMenu(Item* item, POINT pt)
             entries.push_back({ L"Запустить от администратора", false, false, false,
                                 [item] { Launch(*item, true); } });
         entries.push_back({ L"Переименовать", false, false, false, [item] { RenameItem(item); } });
+    }
+
+    std::wstring location = ItemLocation(*item);
+    if (!location.empty())
+    {
+        entries.push_back({ L"", true });
+        entries.push_back({ L"Показать в проводнике", false, false, false, [location] {
+            std::wstring args = L"/select,\"" + location + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        } });
     }
 
     entries.push_back({ L"", true });
@@ -5480,6 +5534,115 @@ static void InitHotkey()
 }
 
 // ---------------------------------------------------------------------------
+// Перехват клавиши Win
+// ---------------------------------------------------------------------------
+static HHOOK g_winHook = nullptr;
+static HANDLE g_winHookThread = nullptr;
+static DWORD g_winHookThreadId = 0;
+static bool g_winHookActive = false;
+
+static bool g_winDown = false;
+static bool g_winCombo = false;
+static DWORD g_winKeyVk = VK_LWIN;
+
+static LRESULT CALLBACK WinKeyProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION)
+    {
+        const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
+        bool injected = (kb->flags & LLKHF_INJECTED) != 0;
+        bool up = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+        bool isWin = kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN;
+
+        if (!injected)
+        {
+            if (isWin)
+            {
+                if (!up)
+                {
+                    if (!g_winDown)
+                    {
+                        g_winDown = true;
+                        g_winCombo = false;
+                        g_winKeyVk = kb->vkCode;
+                    }
+                    return 1;
+                }
+
+                if (!g_winDown)
+                    return 1;
+
+                bool combo = g_winCombo;
+                g_winDown = false;
+                g_winCombo = false;
+
+                if (combo)
+                    return CallNextHookEx(g_winHook, code, wParam, lParam);
+
+                if (app.hwnd)
+                    PostMessageW(app.hwnd, WM_APP_WINKEY, 0, 0);
+                return 1;
+            }
+
+            // Нажали другую клавишу при зажатом Win — возвращаем Win системе,
+            // чтобы работали сочетания (Win+E, Win+R и т.д.).
+            if (g_winDown && !g_winCombo)
+            {
+                g_winCombo = true;
+                INPUT input{};
+                input.type = INPUT_KEYBOARD;
+                input.ki.wVk = (WORD)g_winKeyVk;
+                SendInput(1, &input, sizeof(INPUT));
+            }
+        }
+    }
+    return CallNextHookEx(g_winHook, code, wParam, lParam);
+}
+
+static DWORD WINAPI WinKeyThread(LPVOID)
+{
+    g_winHook = SetWindowsHookExW(WH_KEYBOARD_LL, WinKeyProc, GetModuleHandleW(nullptr), 0);
+    if (!g_winHook)
+        return 0;
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnhookWindowsHookEx(g_winHook);
+    g_winHook = nullptr;
+    return 0;
+}
+
+static void SetWinKeyHook(bool enabled)
+{
+    if (enabled && !g_winHookActive)
+    {
+        g_winHookActive = true;
+        g_winHookThread = CreateThread(nullptr, 0, WinKeyThread, nullptr, 0, &g_winHookThreadId);
+        if (!g_winHookThread)
+            g_winHookActive = false;
+    }
+    else if (!enabled && g_winHookActive)
+    {
+        g_winHookActive = false;
+        if (g_winHookThreadId)
+            PostThreadMessageW(g_winHookThreadId, WM_QUIT, 0, 0);
+        if (g_winHookThread)
+        {
+            WaitForSingleObject(g_winHookThread, 2000);
+            CloseHandle(g_winHookThread);
+            g_winHookThread = nullptr;
+        }
+        g_winDown = false;
+        g_winCombo = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Окно
 // ---------------------------------------------------------------------------
 static void ShowLauncher()
@@ -5579,6 +5742,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_APP_SHOW:
         ShowLauncher();
+        return 0;
+
+    case WM_APP_WINKEY:
+        if (g_overlayOpen) return 0;
+        if (IsWindowVisible(hwnd)) HideLauncher();
+        else ShowLauncher();
         return 0;
 
     case WM_APP_TRAY:
@@ -6226,6 +6395,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     InitTray();
     InitHotkey();
+    SetWinKeyHook(app.config.winKey);
     MigrateAutostart();
     ShowLauncher();
     StartAutoUpdateCheck();
