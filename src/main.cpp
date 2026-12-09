@@ -2433,16 +2433,119 @@ struct PinnedStartApps
     bool failed = false;
 };
 
-static PinnedStartApps LoadPinnedStartApps()
+static bool ResolvePinnedId(const std::wstring& rawId, Item& out)
 {
-    PinnedStartApps result;
+    std::wstring id = rawId;
+    if (id.size() > 2 && id[1] == L'~' && (id[0] == L'P' || id[0] == L'W'))
+        id = id.substr(2);
 
+    size_t first = id.find_first_not_of(L" \t\r\n");
+    size_t last = id.find_last_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return false;
+    id = id.substr(first, last - first + 1);
+
+    // Локальный путь: ярлык, exe или папка.
+    if (id.size() > 2 && id[1] == L':' && (id[2] == L'\\' || id[2] == L'/'))
+    {
+        if (!FileExists(id) && !DirExists(id)) return false;
+        out = MakeItemFromPath(id);
+        return true;
+    }
+
+    for (const auto& entry : LoadStoreApps())
+    {
+        if (Lower(entry.aumid) == Lower(id))
+        {
+            out.type = L"aumid";
+            out.name = entry.name;
+            out.aumid = entry.aumid;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Start11 держит закреплённые в HKCU\Software\Stardock\Start8\Start8.ini.
+static bool ReadStart11Pinned(std::vector<std::wstring>& ids)
+{
+    DWORD win11 = 1, win11Size = sizeof(win11);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Stardock\\Start8\\Start8.ini\\Start8",
+                     L"SubWin11Mode", RRF_RT_REG_DWORD, nullptr, &win11, &win11Size) != ERROR_SUCCESS)
+        win11 = 1;
+
+    std::wstring keyPath = L"Software\\Stardock\\Start8\\Start8.ini\\";
+    keyPath += win11 ? L"GroupContents11\\$PINNEDDEF$" : L"GroupContents\\$PINNEDDEF$";
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+
+    DWORD values = 0, maxName = 0, maxData = 0;
+    LONG status = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   &values, &maxName, &maxData, nullptr, nullptr);
+    if (status != ERROR_SUCCESS || values == 0)
+    {
+        RegCloseKey(key);
+        return false;
+    }
+
+    std::vector<std::pair<long, std::wstring>> entries;
+    entries.reserve(values);
+
+    for (DWORD i = 0; i < values; ++i)
+    {
+        std::wstring name(maxName + 2, L'\0');
+        DWORD nameLen = (DWORD)name.size();
+        std::vector<wchar_t> data(maxData / sizeof(wchar_t) + 2);
+        DWORD dataLen = (DWORD)(data.size() * sizeof(wchar_t));
+        DWORD type = 0;
+
+        if (RegEnumValueW(key, i, name.data(), &nameLen, nullptr, &type,
+                          (LPBYTE)data.data(), &dataLen) != ERROR_SUCCESS)
+            continue;
+        if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
+
+        std::wstring value(data.data(), dataLen / sizeof(wchar_t));
+        while (!value.empty() && value.back() == L'\0') value.pop_back();
+        if (value.empty()) continue;
+
+        std::vector<std::wstring> parts;
+        size_t start = 0;
+        while (true)
+        {
+            size_t bar = value.find(L'|', start);
+            parts.push_back(value.substr(start, bar == std::wstring::npos ? std::wstring::npos
+                                                                         : bar - start));
+            if (bar == std::wstring::npos) break;
+            start = bar + 1;
+        }
+
+        long order = (long)i;
+        if (parts.size() > 7)
+            order = _wtoi(parts[7].c_str());
+        else if (parts.size() > 4)
+            order = _wtoi(parts[4].c_str()) * 100 + _wtoi(parts[3].c_str());
+
+        entries.emplace_back(order, parts[0]);
+    }
+    RegCloseKey(key);
+
+    if (entries.empty()) return false;
+
+    std::sort(entries.begin(), entries.end(),
+              [](const std::pair<long, std::wstring>& a, const std::pair<long, std::wstring>& b)
+              { return a.first < b.first; });
+
+    for (auto& entry : entries)
+        ids.push_back(std::move(entry.second));
+    return true;
+}
+
+static bool ReadNativePinned(std::vector<std::wstring>& ids)
+{
     std::string text;
     if (!ReadStartMenuPins(text))
-    {
-        result.failed = true;
-        return result;
-    }
+        return false;
 
     json doc;
     try
@@ -2451,45 +2554,40 @@ static PinnedStartApps LoadPinnedStartApps()
     }
     catch (...)
     {
-        result.failed = true;
-        return result;
+        return false;
     }
 
     if (!doc.contains("pinnedList") || !doc["pinnedList"].is_array())
+        return false;
+
+    for (const auto& pin : doc["pinnedList"])
+    {
+        if (!pin.is_object()) continue;
+        std::wstring id = Widen(pin.value("id", std::string()));
+        if (id.size() > 2)
+            ids.push_back(std::move(id));
+    }
+    return !ids.empty();
+}
+
+static PinnedStartApps LoadPinnedStartApps()
+{
+    PinnedStartApps result;
+
+    std::vector<std::wstring> ids;
+    if (!ReadStart11Pinned(ids) && !ReadNativePinned(ids))
     {
         result.failed = true;
         return result;
     }
 
-    auto& apps = LoadStoreApps();
-    for (const auto& pin : doc["pinnedList"])
+    for (const auto& id : ids)
     {
-        if (!pin.is_object()) continue;
-
-        std::wstring id = Widen(pin.value("id", std::string()));
-        if (id.size() < 3 || id[1] != L'~') continue;
-        std::wstring aumid = id.substr(2);
-
-        const StoreAppEntry* found = nullptr;
-        for (const auto& entry : apps)
-        {
-            if (Lower(entry.aumid) == Lower(aumid))
-            {
-                found = &entry;
-                break;
-            }
-        }
-        if (!found)
-        {
-            result.unknown++;
-            continue;
-        }
-
         Item it;
-        it.type = L"aumid";
-        it.name = found->name;
-        it.aumid = found->aumid;
-        result.items.push_back(std::move(it));
+        if (ResolvePinnedId(id, it))
+            result.items.push_back(std::move(it));
+        else
+            result.unknown++;
     }
 
     // Одинаковые названия — один раз.
