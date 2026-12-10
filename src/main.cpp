@@ -333,6 +333,10 @@ struct Config
     int iconSize = 62;
     int tileWidth = 126;
     int tileHeight = 124;
+    int gridColumns = 0;
+    int gridRows = 0;
+    double customX = 0.5;
+    double customY = 0.5;
     bool startWithWindows = false;
     bool autoUpdate = true;
     bool winKey = false;
@@ -410,7 +414,7 @@ static Config ParseConfig(const std::wstring& text)
         if (cfg.hotkey.empty()) cfg.hotkey = L"Alt+Space";
         cfg.position = JStr(j, "position");
         if (cfg.position != L"center" && cfg.position != L"top" && cfg.position != L"bottom" &&
-            cfg.position != L"left" && cfg.position != L"right")
+            cfg.position != L"left" && cfg.position != L"right" && cfg.position != L"custom")
             cfg.position = L"center";
 
         auto readInt = [&](const char* key, int fallback, int minimum, int maximum)
@@ -423,6 +427,13 @@ static Config ParseConfig(const std::wstring& text)
         cfg.iconSize = readInt("iconSize", 62, 32, 96);
         cfg.tileWidth = readInt("tileWidth", 126, 96, 200);
         cfg.tileHeight = readInt("tileHeight", 124, 96, 200);
+        cfg.gridColumns = readInt("gridColumns", 0, 0, 32);
+        cfg.gridRows = readInt("gridRows", 0, 0, 32);
+
+        if (j.contains("customX") && j["customX"].is_number())
+            cfg.customX = std::clamp(j["customX"].get<double>(), 0.0, 1.0);
+        if (j.contains("customY") && j["customY"].is_number())
+            cfg.customY = std::clamp(j["customY"].get<double>(), 0.0, 1.0);
         if (j.contains("startWithWindows") && j["startWithWindows"].is_boolean())
             cfg.startWithWindows = j["startWithWindows"].get<bool>();
         if (j.contains("autoUpdate") && j["autoUpdate"].is_boolean())
@@ -479,6 +490,10 @@ static void SaveConfig(const Config& cfg)
     j["iconSize"] = cfg.iconSize;
     j["tileWidth"] = cfg.tileWidth;
     j["tileHeight"] = cfg.tileHeight;
+    j["gridColumns"] = cfg.gridColumns;
+    j["gridRows"] = cfg.gridRows;
+    j["customX"] = cfg.customX;
+    j["customY"] = cfg.customY;
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
     j["winKey"] = cfg.winKey;
@@ -1089,6 +1104,7 @@ struct AppState
     Layout layout;
 
     int suppressHide = 0;
+    bool positioning = false;
     HICON trayIcon = nullptr;
     std::wstring activeHotkey;
     std::wstring status;
@@ -1246,8 +1262,81 @@ static int TileHeightDip()
     return std::max(std::clamp(app.config.tileHeight, 96, 200), IconSizeDip() + 44);
 }
 
+static bool HasCustomGrid()
+{
+    return app.config.gridColumns > 0 || app.config.gridRows > 0;
+}
+
+static void CursorWorkArea(RECT& work)
+{
+    POINT pt;
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    work = mi.rcWork;
+}
+
+static int MaxGridColumnsForWork(const RECT& work, int tileWidthDip)
+{
+    int usable = std::max(1, (int)(work.right - work.left) - 96);
+    return std::max(1, usable / std::max(1, tileWidthDip + 2));
+}
+
+static int MaxGridRowsForWork(const RECT& work, int widthDip, int tileHeightDip)
+{
+    int usable = std::max(1, (int)(work.bottom - work.top) - (56 + 66 + 16) -
+                                 DockHeightDip(widthDip));
+    return std::max(1, usable / std::max(1, tileHeightDip));
+}
+
+static int MaxGridColumnsForWork(const RECT& work)
+{
+    return MaxGridColumnsForWork(work, TileWidthDip());
+}
+
+static int MaxGridRowsForWork(const RECT& work, int widthDip)
+{
+    return MaxGridRowsForWork(work, widthDip, TileHeightDip());
+}
+
 static Layout ComputeLayout(int count, bool folderHeader)
 {
+    if (HasCustomGrid())
+    {
+        RECT work{};
+        CursorWorkArea(work);
+        if (count <= 0) count = 1;
+
+        Layout fixed;
+        int maxCols = MaxGridColumnsForWork(work);
+
+        if (app.config.gridColumns > 0)
+        {
+            fixed.columns = std::min(app.config.gridColumns, maxCols);
+        }
+        else
+        {
+            fixed.columns = std::max(1, (int)std::ceil(count / (double)std::max(1, app.config.gridRows)));
+            fixed.columns = std::min(fixed.columns, maxCols);
+        }
+        fixed.widthDip = std::max(620, fixed.columns * (TileWidthDip() + 2) + 96);
+
+        int maxRows = MaxGridRowsForWork(work, fixed.widthDip);
+        if (app.config.gridRows > 0)
+            fixed.rows = std::min(app.config.gridRows, maxRows);
+        else
+        {
+            fixed.rows = std::max(1, (int)std::ceil(count / (double)fixed.columns));
+            fixed.rows = std::min(fixed.rows, maxRows);
+        }
+
+        fixed.heightDip = 56 + 66 + (folderHeader ? 48 : 0) + fixed.rows * TileHeightDip() + 16;
+        fixed.heightDip += DockHeightDip(fixed.widthDip);
+        return fixed;
+    }
+
     Layout l;
     if (count <= 0) count = 1;
     if (count <= 4) l.columns = count;
@@ -1362,6 +1451,13 @@ static void CenterOnCursorMonitor()
         x = work.left + margin;
     else if (app.config.position == L"right")
         x = work.right - app.width - margin;
+    else if (app.config.position == L"custom")
+    {
+        int spanX = std::max(0, (int)(work.right - work.left) - app.width);
+        int spanY = std::max(0, (int)(work.bottom - work.top) - app.height);
+        x = work.left + (int)std::lround(app.config.customX * spanX);
+        y = work.top + (int)std::lround(app.config.customY * spanY);
+    }
 
     if (x < work.left) x = work.left;
     if (y < work.top) y = work.top;
@@ -1393,7 +1489,7 @@ static void ForceForegroundWindow(HWND hwnd)
         AttachThreadInput(foregroundThread, currentThread, FALSE);
 }
 
-static void ApplyLayout(int count, bool folderHeader)
+static void ApplyLayout(int count, bool folderHeader, bool reposition = true)
 {
     app.layout = ComputeLayout(count, folderHeader);
     app.scale = GetDpiForWindow(app.hwnd) / 96.0f;
@@ -1405,7 +1501,26 @@ static void ApplyLayout(int count, bool folderHeader)
         app.height = h;
         RecreateSurface();
     }
-    CenterOnCursorMonitor();
+
+    if (reposition || !app.hwnd || !IsWindowVisible(app.hwnd))
+    {
+        CenterOnCursorMonitor();
+        return;
+    }
+
+    // При навигации по папкам не перецентровываем окно: держим якорь на месте.
+    RECT old{};
+    GetWindowRect(app.hwnd, &old);
+    int x = old.left;
+    int y = old.top;
+
+    if (app.config.position == L"bottom")
+        y = old.bottom - h;
+    else if (app.config.position == L"right")
+        x = old.right - w;
+
+    ClampToWorkArea(x, y, w, h);
+    SetWindowPos(app.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static void SetVisibleItems()
@@ -1834,7 +1949,7 @@ static void DrawContent(Graphics& g)
     }
 
     int columns = app.layout.columns;
-    if (app.searchMode)
+    if (app.searchMode && !HasCustomGrid())
     {
         columns = std::max(1, (int)((app.width - 96 * s) / (TileWidthDip() * s)));
     }
@@ -2077,8 +2192,21 @@ static void Render()
     Pen top(Color(40, 255, 255, 255), 1.0f);
     gfx.DrawLine(&top, PointF(panel.X + 30 * s, panel.Y + 1), PointF(panel.GetRight() - 30 * s, panel.Y + 1));
 
-    DrawSearchAndHeader(gfx);
+    if (!app.positioning)
+        DrawSearchAndHeader(gfx);
     DrawContent(gfx);
+
+    if (app.positioning)
+    {
+        RectF bar(panel.X + 22 * s, panel.Y + 13 * s, panel.Width - 44 * s, 40 * s);
+        FillRounded(gfx, bar, 12 * s, Color(235, 18, 22, 32));
+        StrokeRounded(gfx, bar, 12 * s, Accent(), 1.0f);
+        FontFamily family(L"Segoe UI Variable Text");
+        Font font(&family, 13 * s, FontStyleRegular, UnitPixel);
+        DrawText(gfx, L"Перетащите окно мышью  •  Enter — сохранить  •  Esc — отмена",
+                 font, bar, TextColor(), StringAlignmentCenter);
+    }
+
     DrawDragGhost(gfx);
     RenderQueuedTextTo(app.memDC, app.width, app.height);
 
@@ -2146,7 +2274,7 @@ static void RefreshState()
     if (app.currentFolder) PrepareDeep(*app.currentFolder);
     PreparePinnedIcons();
     SetVisibleItems();
-    ApplyLayout((int)app.visible.size(), app.currentFolder != nullptr && !app.searchMode);
+    ApplyLayout((int)app.visible.size(), app.currentFolder != nullptr && !app.searchMode, false);
     Render();
 }
 
@@ -2159,7 +2287,7 @@ static void ShowRoot()
     app.scrollRow = 0;
     ClearSelection();
     SetVisibleItems();
-    ApplyLayout((int)app.visible.size(), false);
+    ApplyLayout((int)app.visible.size(), false, false);
     Render();
 }
 
@@ -2172,7 +2300,7 @@ static void ShowFolder(Item* folder)
     app.currentFolder = folder;
     PrepareDeep(*folder);
     SetVisibleItems();
-    ApplyLayout((int)app.visible.size(), true);
+    ApplyLayout((int)app.visible.size(), true, false);
     Render();
 }
 
@@ -2194,7 +2322,7 @@ static void BackOneLevel()
         app.folderStack.pop_back();
         PrepareDeep(*app.currentFolder);
         SetVisibleItems();
-        ApplyLayout((int)app.visible.size(), true);
+        ApplyLayout((int)app.visible.size(), true, false);
     }
     else
     {
@@ -2609,7 +2737,7 @@ static void UpdateSearch()
     {
         app.searchMode = false;
         SetVisibleItems();
-        ApplyLayout((int)app.visible.size(), app.currentFolder != nullptr);
+        ApplyLayout((int)app.visible.size(), app.currentFolder != nullptr, false);
         Render();
         return;
     }
@@ -2705,7 +2833,7 @@ static void UpdateSearch()
 
     // Окно поиска — фиксированный размер, чтобы не прыгало при каждом символе.
     if (!wasSearching)
-        ApplyLayout(24, false);
+        ApplyLayout(24, false, false);
 
     Render();
 }
@@ -2720,7 +2848,7 @@ static void MoveSelection(int dx, int dy)
         return;
     }
     int columns = app.layout.columns;
-    if (app.searchMode)
+    if (app.searchMode && !HasCustomGrid())
         columns = std::max(1, (int)((app.width - 96 * app.scale) / (TileWidthDip() * app.scale)));
     int next = app.selected + dx + dy * columns;
     if (next < 0) next = 0;
@@ -3496,6 +3624,7 @@ static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk);
 static bool TryRegisterHotkey(const std::wstring& text);
 static void InitHotkey();
 static void SetWinKeyHook(bool enabled);
+static void ShowLauncher();
 static void OpenSettings();
 static void OpenAppearance();
 static void OpenStartMenuImport();
@@ -3554,6 +3683,7 @@ struct Overlay
     virtual void OnChar(wchar_t ch) {}
     virtual void OnWheel(int delta) {}
     virtual bool OnDown(int x, int y) { return false; }
+    virtual bool OnEscape() { return false; }
 
     bool Create(int w, int h, int x, int y);
     void CreateSurface();
@@ -3748,11 +3878,26 @@ LRESULT CALLBACK Overlay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         o->OnClick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) { o->Close(); return 0; }
+        if (wp == VK_ESCAPE)
+        {
+            if (o->OnEscape())
+                return 0;
+            o->Close();
+            return 0;
+        }
         o->OnKey(wp);
         return 0;
     case WM_CHAR:
         o->OnChar((wchar_t)wp);
+        return 0;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_ESCAPE)
+        {
+            if (!o->OnEscape())
+                o->Close();
+            return 0;
+        }
+        o->OnKey(wp);
         return 0;
     case WM_MOUSEWHEEL:
         o->OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
@@ -4671,46 +4816,45 @@ struct AppearanceOverlay : Overlay
     int iconSize = 62;
     int tileWidth = 126;
     int tileHeight = 124;
+    int gridColumns = 0;
+    int gridRows = 0;
     bool saved = false;
 
-    RECT minusRects[3]{};
-    RECT plusRects[3]{};
+    RECT minusRects[5]{};
+    RECT plusRects[5]{};
     RECT resetRect{}, cancelRect{}, doneRect{}, previewRect{};
     float contentX = 0, contentW = 0;
     float titleY = 0, subtitleY = 0, previewY = 0, previewH = 0;
-    float rowY[3]{}, hintY = 0, footerY = 0;
+    float rowY[5]{}, hintY = 0, footerY = 0;
     int hintLines = 0;
 
     void Build()
     {
         float s = app.scale;
-        int W = (int)std::lround(520 * s);
+        int W = (int)std::lround(480 * s);
         contentX = 46 * s;
         contentW = W - contentX * 2;
 
         FontFamily family(L"Segoe UI Variable Text");
-        Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
-        std::wstring hint = L"Плитка не может быть меньше иконки. Изменения применяются сразу.";
-        hintLines = (int)WrapText(hint, small, contentW).size();
 
-        float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
+        float outer = 18 * s, innerTop = 18 * s, innerBottom = 18 * s;
         titleY = outer + innerTop;
         subtitleY = titleY + 26 * s + 2 * s;
 
-        previewY = subtitleY + 18 * s + 14 * s;
-        previewH = std::max(96 * s, TileHeightDip() * s + 10 * s);
+        previewY = subtitleY + 18 * s + 12 * s;
+        previewH = 70 * s;
         previewRect = { (LONG)contentX, (LONG)previewY, (LONG)(contentX + contentW),
                         (LONG)(previewY + previewH) };
 
-        float y = previewY + previewH + 14 * s;
-        for (int i = 0; i < 3; ++i)
+        float y = previewY + previewH + 10 * s;
+        for (int i = 0; i < 5; ++i)
         {
             rowY[i] = y;
-            y += 40 * s + 8 * s;
+            y += 38 * s + 6 * s;
         }
 
-        hintY = y + 6 * s;
-        footerY = hintY + hintLines * 16 * s + 20 * s;
+        hintY = y + 4 * s;
+        footerY = y + 10 * s;
 
         Font btn(&family, 13 * s, FontStyleBold, UnitPixel);
         float doneW = std::max(92 * s, MeasureTextWidth(L"Готово", btn) + 30 * s);
@@ -4723,7 +4867,7 @@ struct AppearanceOverlay : Overlay
         resetRect = { (LONG)contentX, (LONG)footerY, (LONG)(contentX + resetW),
                       (LONG)(footerY + 38 * s) };
 
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 5; ++i)
         {
             minusRects[i] = { (LONG)(contentX + contentW - 150 * s), (LONG)rowY[i],
                               (LONG)(contentX + contentW - 116 * s), (LONG)(rowY[i] + 34 * s) };
@@ -4735,7 +4879,7 @@ struct AppearanceOverlay : Overlay
         height = (int)std::lround(footerY + 38 * s + innerBottom + outer);
     }
 
-    void DrawStepper(Graphics& g, int index, const wchar_t* label, int value, bool canPlus)
+    void DrawStepper(Graphics& g, int index, const wchar_t* label, const std::wstring& value, bool canPlus)
     {
         float s = app.scale;
         FontFamily family(L"Segoe UI Variable Text");
@@ -4758,11 +4902,11 @@ struct AppearanceOverlay : Overlay
         DrawText(g, L"−", glyph, minus, TextColor(), StringAlignmentCenter);
 
         FillRounded(g, plus, 8 * s, Color(18, 255, 255, 255));
-        StrokeRounded(g, plus, 8 * s, canPlus ? (hover == 103 + index ? Accent() : Color(40, 255, 255, 255))
+        StrokeRounded(g, plus, 8 * s, canPlus ? (hover == 110 + index ? Accent() : Color(40, 255, 255, 255))
                                              : Color(20, 255, 255, 255), 1.0f);
         DrawText(g, L"+", glyph, plus, canPlus ? TextColor() : Dim(), StringAlignmentCenter);
 
-        DrawText(g, std::to_wstring(value), valueFont,
+        DrawText(g, value, valueFont,
                  RectF(minus.GetRight() + 4 * s, rowY[index] + 7 * s,
                        plus.X - minus.GetRight() - 8 * s, 24 * s),
                  TextColor(), StringAlignmentCenter);
@@ -4777,52 +4921,55 @@ struct AppearanceOverlay : Overlay
         FillRounded(g, box, 12 * s, Color(10, 255, 255, 255));
         StrokeRounded(g, box, 12 * s, Color(30, 255, 255, 255), 1.0f);
 
-        float tw = std::max(40, tileWidth) * s;
-        float th = std::max(40, tileHeight) * s;
+        float rawW = std::max(40, tileWidth) * s;
+        float rawH = std::max(40, tileHeight) * s;
         float gap = 10 * s;
 
-        int shown = (2 * tw + gap <= box.Width - 16 * s) ? 2 : 1;
-        std::vector<Item*> sample;
-        for (size_t i = 0; i < app.visible.size() && (int)sample.size() < shown; ++i)
-            sample.push_back(app.visible[i]);
-        while ((int)sample.size() < shown)
-            sample.push_back(nullptr);
+        float maxW = (box.Width - 16 * s - gap) / 2.0f;
+        float maxH = box.Height - 8 * s;
+        float scale = 1.0f;
+        if (rawW > maxW) scale = maxW / rawW;
+        if (rawH * scale > maxH) scale = std::min(scale, maxH / rawH);
+        scale = std::clamp(scale, 0.3f, 1.0f);
 
-        float totalW = shown * tw + (shown - 1) * gap;
+        float tw = rawW * scale;
+        float th = rawH * scale;
+        float gapS = gap * scale;
+        float isz = iconSize * s * scale;
+
+        int available = std::min(2, (int)app.visible.size());
+        if (available <= 0)
+            return;
+
+        float totalW = available * tw + (available - 1) * gapS;
         float x = box.X + (box.Width - totalW) / 2;
         float y = box.Y + (box.Height - th) / 2;
 
         FontFamily family(L"Segoe UI Variable Text");
         Font label(&family, 12.5f * s, FontStyleRegular, UnitPixel);
 
-        for (int i = 0; i < shown; ++i)
+        for (int i = 0; i < available; ++i)
         {
-            RectF tile(x + i * (tw + gap), y, tw, th);
-            FillRounded(g, tile, 14 * s, Color(24, 255, 255, 255));
+            Item* src = app.visible[i];
+            RectF tile(x + i * (tw + gapS), y, tw, th);
+            FillRounded(g, tile, 14 * s * scale, Color(24, 255, 255, 255));
 
-            float isz = iconSize * s;
-            RectF icon(tile.X + (tw - isz) / 2, tile.Y + 10 * s, isz, isz);
+            float pad = 10 * s * scale;
+            RectF icon(tile.X + (tw - isz) / 2, tile.Y + pad, isz, isz);
 
-            std::shared_ptr<Bitmap> bmp;
-            std::wstring name;
-            if (sample[i])
-            {
-                if (!sample[i]->icon)
-                    sample[i]->icon = GetIconFor(*sample[i]);
-                bmp = sample[i]->icon;
-                name = sample[i]->name;
-            }
+            if (!src->icon)
+                src->icon = GetIconFor(*src);
 
-            if (bmp)
-                g.DrawImage(bmp.get(), RectF(icon.X + 2 * s, icon.Y + 2 * s,
-                                             icon.Width - 4 * s, icon.Height - 4 * s),
-                            0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(), UnitPixel);
+            if (src->icon)
+                g.DrawImage(src->icon.get(), RectF(icon.X + 2 * s * scale, icon.Y + 2 * s * scale,
+                                                   icon.Width - 4 * s * scale, icon.Height - 4 * s * scale),
+                            0, 0, (REAL)src->icon->GetWidth(), (REAL)src->icon->GetHeight(), UnitPixel);
             else
-                FillRounded(g, icon, 12 * s, Color(60, 142, 160, 255));
+                FillRounded(g, icon, 12 * s * scale, Color(60, 142, 160, 255));
 
-            if (!name.empty())
-                DrawText(g, name, label,
-                         RectF(tile.X + 2 * s, tile.Y + 10 * s + isz + 4 * s, tw - 4 * s, 18 * s),
+            if (!src->name.empty())
+                DrawText(g, src->name, label,
+                         RectF(tile.X + 2 * s, tile.Y + pad + isz + 3 * s, tw - 4 * s, 18 * s),
                          TextColor(), StringAlignmentCenter);
         }
     }
@@ -4832,10 +4979,12 @@ struct AppearanceOverlay : Overlay
         app.config.iconSize = iconSize;
         app.config.tileWidth = tileWidth;
         app.config.tileHeight = tileHeight;
+        app.config.gridColumns = gridColumns;
+        app.config.gridRows = gridRows;
 
         int count = (int)app.visible.size();
         if (count <= 0) count = (int)app.config.items.size();
-        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode);
+        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode, true);
         Render();
     }
 
@@ -4857,28 +5006,24 @@ struct AppearanceOverlay : Overlay
 
         DrawPreview(g);
 
-        DrawStepper(g, 0, L"Размер иконок", iconSize, true);
-        DrawStepper(g, 1, L"Ширина плитки", tileWidth, true);
-        DrawStepper(g, 2, L"Высота плитки", tileHeight, true);
-
-        std::wstring hint = L"Плитка не может быть меньше иконки. Изменения применяются сразу.";
-        auto wrapped = WrapText(hint, small, contentW);
-        for (size_t i = 0; i < wrapped.size(); ++i)
-            DrawText(g, wrapped[i], small,
-                     RectF(contentX, hintY + i * 16 * s, contentW, 16 * s), Dim());
+        DrawStepper(g, 0, L"Размер иконок", std::to_wstring(iconSize), true);
+        DrawStepper(g, 1, L"Ширина плитки", std::to_wstring(tileWidth), true);
+        DrawStepper(g, 2, L"Высота плитки", std::to_wstring(tileHeight), true);
+        DrawStepper(g, 3, L"Колонок в сетке", gridColumns == 0 ? L"Авто" : std::to_wstring(gridColumns), true);
+        DrawStepper(g, 4, L"Строк в сетке", gridRows == 0 ? L"Авто" : std::to_wstring(gridRows), true);
 
         DrawGhostButton(g, RectF((REAL)resetRect.left, (REAL)resetRect.top,
                                  (REAL)(resetRect.right - resetRect.left),
                                  (REAL)(resetRect.bottom - resetRect.top)),
-                        L"Сбросить", btn, hover == 106);
+                        L"Сбросить", btn, hover == 120);
         DrawGhostButton(g, RectF((REAL)cancelRect.left, (REAL)cancelRect.top,
                                  (REAL)(cancelRect.right - cancelRect.left),
                                  (REAL)(cancelRect.bottom - cancelRect.top)),
-                        L"Отмена", btn, hover == 107);
+                        L"Отмена", btn, hover == 121);
         DrawPrimaryButton(g, RectF((REAL)doneRect.left, (REAL)doneRect.top,
                                    (REAL)(doneRect.right - doneRect.left),
                                    (REAL)(doneRect.bottom - doneRect.top)),
-                          L"Готово", btn, hover == 108);
+                          L"Готово", btn, hover == 122);
     }
 
     bool In(RECT r, int x, int y) const
@@ -4889,14 +5034,14 @@ struct AppearanceOverlay : Overlay
     void OnMove(int x, int y) override
     {
         int h = -1;
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 5; ++i)
         {
             if (In(minusRects[i], x, y)) h = 100 + i;
-            else if (In(plusRects[i], x, y)) h = 103 + i;
+            else if (In(plusRects[i], x, y)) h = 110 + i;
         }
-        if (In(resetRect, x, y)) h = 106;
-        else if (In(cancelRect, x, y)) h = 107;
-        else if (In(doneRect, x, y)) h = 108;
+        if (In(resetRect, x, y)) h = 120;
+        else if (In(cancelRect, x, y)) h = 121;
+        else if (In(doneRect, x, y)) h = 122;
 
         if (h != hover)
         {
@@ -4913,7 +5058,7 @@ struct AppearanceOverlay : Overlay
             return;
         }
 
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 5; ++i)
         {
             if (In(minusRects[i], x, y)) { Step(i, -1); return; }
             if (In(plusRects[i], x, y)) { Step(i, +1); return; }
@@ -4924,6 +5069,8 @@ struct AppearanceOverlay : Overlay
             iconSize = 62;
             tileWidth = 126;
             tileHeight = 124;
+            gridColumns = 0;
+            gridRows = 0;
             ApplyLive();
             Paint();
             return;
@@ -4949,10 +5096,27 @@ struct AppearanceOverlay : Overlay
         {
             tileWidth = std::clamp(tileWidth + delta * 6, std::max(96, iconSize + 28), 200);
         }
-        else
+        else if (index == 2)
         {
             tileHeight = std::clamp(tileHeight + delta * 6, std::max(96, iconSize + 44), 200);
         }
+        else if (index == 3)
+        {
+            gridColumns = std::clamp(gridColumns + delta, 0, 32);
+        }
+        else
+        {
+            gridRows = std::clamp(gridRows + delta, 0, 32);
+        }
+
+        // Сетка не должна вылезать за экран.
+        RECT work{};
+        CursorWorkArea(work);
+        int maxCols = MaxGridColumnsForWork(work, tileWidth);
+        int widthDip = std::max(620, std::max(1, gridColumns) * (tileWidth + 2) + 96);
+        int maxRows = MaxGridRowsForWork(work, widthDip, tileHeight);
+        gridColumns = std::min(gridColumns, maxCols);
+        gridRows = std::min(gridRows, maxRows);
 
         ApplyLive();
         Paint();
@@ -4964,11 +5128,23 @@ static void OpenAppearance()
     int oldIcon = app.config.iconSize;
     int oldTileWidth = app.config.tileWidth;
     int oldTileHeight = app.config.tileHeight;
+    int oldGridColumns = app.config.gridColumns;
+    int oldGridRows = app.config.gridRows;
 
     AppearanceOverlay dlg;
     dlg.iconSize = IconSizeDip();
     dlg.tileWidth = TileWidthDip();
     dlg.tileHeight = TileHeightDip();
+    dlg.gridColumns = app.config.gridColumns;
+    dlg.gridRows = app.config.gridRows;
+
+    RECT work{};
+    CursorWorkArea(work);
+    int maxCols = MaxGridColumnsForWork(work, dlg.tileWidth);
+    dlg.gridColumns = std::min(dlg.gridColumns, maxCols);
+    int widthDip = std::max(620, std::max(1, dlg.gridColumns) * (dlg.tileWidth + 2) + 96);
+    dlg.gridRows = std::min(dlg.gridRows, MaxGridRowsForWork(work, widthDip, dlg.tileHeight));
+
     dlg.Build();
 
     RECT orc{};
@@ -4985,10 +5161,12 @@ static void OpenAppearance()
         app.config.iconSize = oldIcon;
         app.config.tileWidth = oldTileWidth;
         app.config.tileHeight = oldTileHeight;
+        app.config.gridColumns = oldGridColumns;
+        app.config.gridRows = oldGridRows;
 
         int count = (int)app.visible.size();
         if (count <= 0) count = (int)app.config.items.size();
-        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode);
+        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode, true);
         Render();
     }
 }
@@ -5001,6 +5179,8 @@ struct SettingsOverlay : Overlay
     bool winKey = false;
     std::wstring position = L"center";
     bool hotkeyFocused = true;
+    bool capturing = false;
+    std::wstring hotkeyBackup;
     std::wstring error;
     std::wstring updateStatus;
 
@@ -5008,9 +5188,10 @@ struct SettingsOverlay : Overlay
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     RECT winKeyBoxRect{}, winKeyRowRect{};
-    RECT posRects[5]{};
+    RECT posRects[6]{};
     RECT appearanceRect{};
     float contentX = 0, contentW = 0;
+    float colW = 0, leftX = 0, rightX = 0, subtitleY = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
     float posLabelY = 0, posY = 0, appearanceLabelY = 0, appearanceY = 0;
     float importLabelY = 0, importHintY = 0;
@@ -5021,89 +5202,105 @@ struct SettingsOverlay : Overlay
     void Build()
     {
         float s = app.scale;
-        int W = (int)std::lround(540 * s);
-        contentX = 48 * s;
+        int W = (int)std::lround(620 * s);
+        contentX = 36 * s;
         contentW = W - contentX * 2;
+
+        float colGap = 20 * s;
+        colW = (contentW - colGap) / 2;
+        leftX = contentX;
+        rightX = contentX + colW + colGap;
 
         FontFamily family(L"Segoe UI Variable Text");
         Font small(&family, 11.5f * s, FontStyleRegular, UnitPixel);
         Font errFont(&family, 12 * s, FontStyleRegular, UnitPixel);
+        Font btnFont(&family, 13 * s, FontStyleBold, UnitPixel);
 
-        std::wstring hint = L"Например: Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space. "
-                            L"Если комбинация занята, приложение подберёт свободную.";
-        hintLines = (int)WrapText(hint, small, contentW).size();
-        std::wstring importHint = L"Приложения, закреплённые в меню «Пуск» (раздел «Закреплено»).";
-        importHintLines = (int)WrapText(importHint, small, contentW).size();
-        updateStatusLines = updateStatus.empty() ? 0 : (int)WrapText(updateStatus, small, contentW).size();
+        std::wstring hint = L"Нажмите на поле и нажмите нужную комбинацию.";
+        std::wstring importHint = L"Приложения из раздела «Закреплено».";
+        hintLines = (int)WrapText(hint, small, colW).size();
+        importHintLines = (int)WrapText(importHint, small, colW).size();
+        updateStatusLines = updateStatus.empty() ? 0 : (int)WrapText(updateStatus, small, colW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
-        float outer = 22 * s, innerTop = 20 * s, innerBottom = 22 * s;
+        float outer = 22 * s, innerTop = 20 * s, innerBottom = 20 * s;
         titleY = outer + innerTop;
-        hotkeyLabelY = titleY + 26 * s + 20 * s + 18 * s + 22 * s;
-        float fieldY = hotkeyLabelY + 18 * s + 9 * s;
-        hintY = fieldY + 40 * s + 7 * s;
-        checkY = hintY + hintLines * 16 * s + 20 * s;
-        winKeyY = checkY + 20 * s + 10 * s;
-        posLabelY = winKeyY + 20 * s + 22 * s;
-        posY = posLabelY + 18 * s + 8 * s;
-        appearanceLabelY = posY + 38 * s + 22 * s;
-        appearanceY = appearanceLabelY + 18 * s + 9 * s;
-        importLabelY = appearanceY + 38 * s + 22 * s;
-        float importY = importLabelY + 18 * s + 9 * s;
-        importHintY = importY + 38 * s + 7 * s;
-        updateLabelY = importHintY + importHintLines * 16 * s + 22 * s;
-        updateCheckY = updateLabelY + 18 * s + 9 * s;
-        updateButtonY = updateCheckY + 22 * s + 8 * s;
-        updateStatusY = updateButtonY + 38 * s + 8 * s;
-        configLabelY = updateStatusY + updateStatusLines * 16 * s + 20 * s;
-        pathY = configLabelY + 18 * s + 9 * s;
-        errorY = pathY + 34 * s + 14 * s;
-        footerY = (errorLines > 0 ? errorY + errorLines * 17 * s + 8 * s : pathY + 34 * s) + 24 * s;
+        subtitleY = titleY + 26 * s + 2 * s;
+        float top = subtitleY + 18 * s + 18 * s;
 
-        hotkeyRect = { (LONG)contentX, (LONG)fieldY, (LONG)(contentX + contentW), (LONG)(fieldY + 40 * s) };
+        // Левая колонка: основное, положение, оформление.
+        hotkeyLabelY = top;
+        float fieldY = hotkeyLabelY + 18 * s + 8 * s;
+        hotkeyRect = { (LONG)leftX, (LONG)fieldY, (LONG)(leftX + colW), (LONG)(fieldY + 40 * s) };
+        hintY = fieldY + 40 * s + 6 * s;
+        checkY = hintY + hintLines * 16 * s + 14 * s;
 
-        Font btnFont(&family, 13 * s, FontStyleBold, UnitPixel);
+        checkBoxRect = { (LONG)leftX, (LONG)checkY, (LONG)(leftX + 18 * s), (LONG)(checkY + 18 * s) };
+        checkRowRect = { (LONG)leftX, (LONG)(checkY - 2 * s), (LONG)(leftX + colW),
+                         (LONG)(checkY + 20 * s) };
+
+        winKeyY = checkY + 22 * s + 6 * s;
+        winKeyBoxRect = { (LONG)leftX, (LONG)winKeyY, (LONG)(leftX + 18 * s),
+                          (LONG)(winKeyY + 18 * s) };
+        winKeyRowRect = { (LONG)leftX, (LONG)(winKeyY - 2 * s), (LONG)(leftX + colW),
+                          (LONG)(winKeyY + 20 * s) };
+
+        posLabelY = winKeyY + 22 * s + 16 * s;
+        float posY1 = posLabelY + 18 * s + 8 * s;
+        float btnGap = 6 * s;
+        float w3 = (colW - btnGap * 2) / 3;
+        float w2 = (colW - btnGap) / 2;
+        posRects[0] = { (LONG)leftX, (LONG)posY1, (LONG)(leftX + w3), (LONG)(posY1 + 34 * s) };
+        posRects[1] = { (LONG)(leftX + w3 + btnGap), (LONG)posY1,
+                        (LONG)(leftX + 2 * w3 + btnGap), (LONG)(posY1 + 34 * s) };
+        posRects[2] = { (LONG)(leftX + 2 * (w3 + btnGap)), (LONG)posY1,
+                        (LONG)(leftX + colW), (LONG)(posY1 + 34 * s) };
+        float posY2 = posY1 + 34 * s + 6 * s;
+        posRects[3] = { (LONG)leftX, (LONG)posY2, (LONG)(leftX + w3), (LONG)(posY2 + 34 * s) };
+        posRects[4] = { (LONG)(leftX + w3 + btnGap), (LONG)posY2,
+                        (LONG)(leftX + 2 * w3 + btnGap), (LONG)(posY2 + 34 * s) };
+        posRects[5] = { (LONG)(leftX + 2 * (w3 + btnGap)), (LONG)posY2,
+                        (LONG)(leftX + colW), (LONG)(posY2 + 34 * s) };
+
+        // Правая колонка: импорт, обновления, оформление.
+        importLabelY = top;
+        float importY = importLabelY + 18 * s + 8 * s;
+        importRect = { (LONG)rightX, (LONG)importY, (LONG)(rightX + colW),
+                       (LONG)(importY + 38 * s) };
+        importHintY = importY + 38 * s + 6 * s;
+
+        updateLabelY = importHintY + importHintLines * 16 * s + 16 * s;
+        updateCheckY = updateLabelY + 18 * s + 8 * s;
+        updateBoxRect = { (LONG)rightX, (LONG)updateCheckY, (LONG)(rightX + 18 * s),
+                          (LONG)(updateCheckY + 18 * s) };
+        updateRowRect = { (LONG)rightX, (LONG)(updateCheckY - 2 * s), (LONG)(rightX + colW),
+                          (LONG)(updateCheckY + 20 * s) };
+        updateButtonY = updateCheckY + 20 * s + 8 * s;
+        checkUpdateRect = { (LONG)rightX, (LONG)updateButtonY, (LONG)(rightX + colW),
+                            (LONG)(updateButtonY + 38 * s) };
+        updateStatusY = updateButtonY + 38 * s + 6 * s;
+
+        appearanceLabelY = updateStatusY + updateStatusLines * 16 * s + 16 * s;
+        appearanceY = appearanceLabelY + 18 * s + 8 * s;
+        appearanceRect = { (LONG)rightX, (LONG)appearanceY, (LONG)(rightX + colW),
+                           (LONG)(appearanceY + 38 * s) };
+
+        // Конфигурация — широкой строкой внизу, чтобы путь был виден целиком.
+        float leftBottom = (float)posRects[5].bottom;
+        float rightBottom = (float)appearanceRect.bottom;
+        configLabelY = std::max(leftBottom, rightBottom) + 16 * s;
+        pathY = configLabelY + 18 * s + 8 * s;
+
         float openW = MeasureTextWidth(L"Открыть", btnFont) + 28 * s;
-        pathRect = { (LONG)contentX, (LONG)pathY, (LONG)(contentX + contentW - openW - 8 * s),
+        pathRect = { (LONG)contentX, (LONG)pathY,
+                     (LONG)(contentX + contentW - openW - 8 * s),
                      (LONG)(pathY + 34 * s) };
         openRect = { (LONG)(contentX + contentW - openW), (LONG)pathY,
                      (LONG)(contentX + contentW), (LONG)(pathY + 34 * s) };
 
-        float importW = MeasureTextWidth(L"Импортировать из меню «Пуск»…", btnFont) + 34 * s;
-        importRect = { (LONG)contentX, (LONG)importY, (LONG)(contentX + importW),
-                       (LONG)(importY + 38 * s) };
-
-        checkBoxRect = { (LONG)contentX, (LONG)checkY, (LONG)(contentX + 18 * s), (LONG)(checkY + 18 * s) };
-        checkRowRect = { (LONG)contentX, (LONG)(checkY - 2 * s), (LONG)(contentX + contentW),
-                         (LONG)(checkY + 20 * s) };
-
-        winKeyBoxRect = { (LONG)contentX, (LONG)winKeyY, (LONG)(contentX + 18 * s),
-                          (LONG)(winKeyY + 18 * s) };
-        winKeyRowRect = { (LONG)contentX, (LONG)(winKeyY - 2 * s), (LONG)(contentX + contentW),
-                          (LONG)(winKeyY + 20 * s) };
-
-        {
-            float gap = 8 * s;
-            float pw = (contentW - gap * 4) / 5;
-            for (int i = 0; i < 5; ++i)
-            {
-                float left = contentX + i * (pw + gap);
-                posRects[i] = { (LONG)left, (LONG)posY, (LONG)(left + pw),
-                                (LONG)(posY + 38 * s) };
-            }
-        }
-
-        float appearanceW = MeasureTextWidth(L"Размер иконок и плиток…", btnFont) + 34 * s;
-        appearanceRect = { (LONG)contentX, (LONG)appearanceY, (LONG)(contentX + appearanceW),
-                           (LONG)(appearanceY + 38 * s) };
-
-        updateBoxRect = { (LONG)contentX, (LONG)updateCheckY, (LONG)(contentX + 18 * s),
-                          (LONG)(updateCheckY + 18 * s) };
-        updateRowRect = { (LONG)contentX, (LONG)(updateCheckY - 2 * s), (LONG)(contentX + contentW),
-                          (LONG)(updateCheckY + 20 * s) };
-        float checkW = std::max(190 * s, MeasureTextWidth(L"Проверить обновления", btnFont) + 30 * s);
-        checkUpdateRect = { (LONG)contentX, (LONG)updateButtonY, (LONG)(contentX + checkW),
-                            (LONG)(updateButtonY + 38 * s) };
+        float contentBottom = (float)pathRect.bottom;
+        errorY = contentBottom + 12 * s;
+        footerY = (errorLines > 0 ? errorY + errorLines * 17 * s + 8 * s : contentBottom) + 14 * s;
 
         float saveW = std::max(96 * s, MeasureTextWidth(L"Сохранить", btnFont) + 32 * s);
         float cancelW = std::max(84 * s, MeasureTextWidth(L"Отмена", btnFont) + 32 * s);
@@ -5137,8 +5334,8 @@ struct SettingsOverlay : Overlay
         Font errFont(&family, 12 * s, FontStyleRegular, UnitPixel);
 
         DrawText(g, L"Настройки", titleFont, RectF(contentX, titleY, contentW, 26 * s), TextColor());
-        DrawText(g, L"Горячая клавиша, автозапуск и конфигурация", subtitleFont,
-                 RectF(contentX, titleY + 26 * s + 2 * s, contentW, 18 * s), Muted());
+        DrawText(g, L"Горячая клавиша, вид, импорт и обновления", subtitleFont,
+                 RectF(contentX, subtitleY, contentW, 18 * s), Muted());
 
         Font closeFont(&family, 15 * s, FontStyleRegular, UnitPixel);
         FontFamily glyphFamily(L"Segoe MDL2 Assets");
@@ -5150,18 +5347,24 @@ struct SettingsOverlay : Overlay
                   hover == 100 ? TextColor() : Muted());
 
         DrawText(g, L"Горячая клавиша", labelFont,
-                 RectF(contentX, hotkeyLabelY, contentW, 18 * s), TextColor());
+                 RectF(leftX, hotkeyLabelY, colW, 18 * s), TextColor());
         DrawInputField(g, RectF((REAL)hotkeyRect.left, (REAL)hotkeyRect.top,
                                 (REAL)(hotkeyRect.right - hotkeyRect.left),
                                 (REAL)(hotkeyRect.bottom - hotkeyRect.top)),
-                       hotkey, hotkeyFocused, caretOn, inputFont);
+                       hotkey, hotkeyFocused && !capturing, caretOn, inputFont);
 
-        std::wstring hint = L"Например: Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space. "
-                            L"Если комбинация занята, приложение подберёт свободную.";
-        auto hintWrapped = WrapText(hint, hintFont, contentW);
+        if (capturing)
+            DrawText(g, L"Нажмите комбинацию…", inputFont,
+                     RectF((REAL)hotkeyRect.left + 12 * s, (REAL)hotkeyRect.top,
+                           (REAL)(hotkeyRect.right - hotkeyRect.left) - 24 * s,
+                           (REAL)(hotkeyRect.bottom - hotkeyRect.top)),
+                     Dim(), StringAlignmentNear, false);
+
+        std::wstring hint = L"Нажмите на поле и нажмите нужную комбинацию.";
+        auto hintWrapped = WrapText(hint, hintFont, colW);
         for (size_t i = 0; i < hintWrapped.size(); ++i)
             DrawText(g, hintWrapped[i], hintFont,
-                     RectF(contentX, hintY + i * 16 * s, contentW, 16 * s), Dim());
+                     RectF(leftX, hintY + i * 16 * s, colW, 16 * s), Dim());
 
         RectF box((REAL)checkBoxRect.left, (REAL)checkBoxRect.top,
                   (REAL)(checkBoxRect.right - checkBoxRect.left),
@@ -5172,7 +5375,7 @@ struct SettingsOverlay : Overlay
             DrawGlyph(g, L"\uE73E", closeGlyph,
                       RectF(box.X, box.Y, box.Width, box.Height), Accent());
         DrawText(g, L"Запускать вместе с Windows", inputFont,
-                 RectF(box.GetRight() + 10 * s, checkY - 2 * s, contentW - 30 * s, 22 * s), TextColor());
+                 RectF(box.GetRight() + 10 * s, checkY - 2 * s, colW - 28 * s, 22 * s), TextColor());
 
         RectF winBox((REAL)winKeyBoxRect.left, (REAL)winKeyBoxRect.top,
                      (REAL)(winKeyBoxRect.right - winKeyBoxRect.left),
@@ -5183,22 +5386,22 @@ struct SettingsOverlay : Overlay
             DrawGlyph(g, L"\uE73E", closeGlyph,
                       RectF(winBox.X, winBox.Y, winBox.Width, winBox.Height), Accent());
         DrawText(g, L"Перехватывать клавишу Win", inputFont,
-                 RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, contentW - 30 * s, 22 * s),
+                 RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, colW - 28 * s, 22 * s),
                  TextColor());
 
         DrawText(g, L"Положение окна", labelFont,
-                 RectF(contentX, posLabelY, contentW, 18 * s), TextColor());
+                 RectF(leftX, posLabelY, colW, 18 * s), TextColor());
 
         {
-            static const wchar_t* labels[5] = { L"Центр", L"Сверху", L"Снизу", L"Слева", L"Справа" };
+            static const wchar_t* labels[6] = { L"Центр", L"Сверху", L"Снизу", L"Слева", L"Справа", L"Кастом" };
             static const wchar_t* values[5] = { L"center", L"top", L"bottom", L"left", L"right" };
             Font posFont(&family, 12.5f * s, FontStyleBold, UnitPixel);
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
             {
                 RectF rect((REAL)posRects[i].left, (REAL)posRects[i].top,
                            (REAL)(posRects[i].right - posRects[i].left),
                            (REAL)(posRects[i].bottom - posRects[i].top));
-                bool selected = position == values[i];
+                bool selected = (i == 5) ? position == L"custom" : position == values[i];
                 if (selected)
                     DrawPrimaryButton(g, rect, labels[i], posFont, hover == 110 + i);
                 else
@@ -5206,15 +5409,8 @@ struct SettingsOverlay : Overlay
             }
         }
 
-        DrawText(g, L"Оформление", labelFont,
-                 RectF(contentX, appearanceLabelY, contentW, 18 * s), TextColor());
-        DrawGhostButton(g, RectF((REAL)appearanceRect.left, (REAL)appearanceRect.top,
-                                 (REAL)(appearanceRect.right - appearanceRect.left),
-                                 (REAL)(appearanceRect.bottom - appearanceRect.top)),
-                        L"Размер иконок и плиток…", btnFont, hover == 106);
-
         DrawText(g, L"Меню «Пуск»", labelFont,
-                 RectF(contentX, importLabelY, contentW, 18 * s), TextColor());
+                 RectF(rightX, importLabelY, colW, 18 * s), TextColor());
 
         DrawGhostButton(g, RectF((REAL)importRect.left, (REAL)importRect.top,
                                  (REAL)(importRect.right - importRect.left),
@@ -5222,15 +5418,15 @@ struct SettingsOverlay : Overlay
                         L"Импортировать из меню «Пуск»…", btnFont, hover == 104);
 
         {
-            std::wstring importHint = L"Приложения, закреплённые в меню «Пуск» (раздел «Закреплено»).";
-            auto wrapped = WrapText(importHint, hintFont, contentW);
+            std::wstring importHint = L"Приложения из раздела «Закреплено».";
+            auto wrapped = WrapText(importHint, hintFont, colW);
             for (size_t i = 0; i < wrapped.size(); ++i)
                 DrawText(g, wrapped[i], hintFont,
-                         RectF(contentX, importHintY + i * 16 * s, contentW, 16 * s), Dim());
+                         RectF(rightX, importHintY + i * 16 * s, colW, 16 * s), Dim());
         }
 
         DrawText(g, L"Обновления", labelFont,
-                 RectF(contentX, updateLabelY, contentW, 18 * s), TextColor());
+                 RectF(rightX, updateLabelY, colW, 18 * s), TextColor());
 
         RectF updateBox((REAL)updateBoxRect.left, (REAL)updateBoxRect.top,
                         (REAL)(updateBoxRect.right - updateBoxRect.left),
@@ -5245,10 +5441,7 @@ struct SettingsOverlay : Overlay
 
         DrawText(g, L"Обновляться автоматически", inputFont,
                  RectF(updateBox.GetRight() + 10 * s, updateCheckY - 2 * s,
-                       contentW - 210 * s, 22 * s), TextColor());
-        DrawText(g, L"Версия " + std::wstring(kAppVersion), smallFont,
-                 RectF(contentX + contentW - 190 * s, updateCheckY, 190 * s, 18 * s),
-                 Dim(), StringAlignmentFar);
+                       colW - 28 * s, 22 * s), TextColor());
 
         DrawGhostButton(g, RectF((REAL)checkUpdateRect.left, (REAL)checkUpdateRect.top,
                                  (REAL)(checkUpdateRect.right - checkUpdateRect.left),
@@ -5257,11 +5450,18 @@ struct SettingsOverlay : Overlay
 
         if (updateStatusLines > 0)
         {
-            auto lines = WrapText(updateStatus, smallFont, contentW);
+            auto lines = WrapText(updateStatus, smallFont, colW);
             for (size_t i = 0; i < lines.size(); ++i)
                 DrawText(g, lines[i], smallFont,
-                         RectF(contentX, updateStatusY + i * 16 * s, contentW, 16 * s), Muted());
+                         RectF(rightX, updateStatusY + i * 16 * s, colW, 16 * s), Muted());
         }
+
+        DrawText(g, L"Оформление", labelFont,
+                 RectF(rightX, appearanceLabelY, colW, 18 * s), TextColor());
+        DrawGhostButton(g, RectF((REAL)appearanceRect.left, (REAL)appearanceRect.top,
+                                 (REAL)(appearanceRect.right - appearanceRect.left),
+                                 (REAL)(appearanceRect.bottom - appearanceRect.top)),
+                        L"Размер иконок и плиток…", btnFont, hover == 106);
 
         DrawText(g, L"Конфигурация", labelFont,
                  RectF(contentX, configLabelY, contentW, 18 * s), TextColor());
@@ -5287,9 +5487,6 @@ struct SettingsOverlay : Overlay
                          RectF(contentX, errorY + i * 17 * s, contentW, 17 * s),
                          Color(255, 255, 122, 138));
         }
-
-        DrawText(g, L"Изменения сохраняются в config.json", smallFont,
-                 RectF(contentX, footerY, contentW - 220 * s, 38 * s), Dim());
 
         DrawGhostButton(g, RectF((REAL)cancelRect.left, (REAL)cancelRect.top,
                                  (REAL)(cancelRect.right - cancelRect.left),
@@ -5323,7 +5520,7 @@ struct SettingsOverlay : Overlay
         else if (In(appearanceRect, x, y)) h = 106;
         else
         {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
             {
                 if (In(posRects[i], x, y))
                 {
@@ -5341,6 +5538,24 @@ struct SettingsOverlay : Overlay
 
     void OnClick(int x, int y) override
     {
+        if (capturing)
+        {
+            if (In(hotkeyRect, x, y))
+            {
+                hotkey.text.clear();
+                hotkey.caret = 0;
+                hotkey.selectAll = false;
+                error.clear();
+                Paint();
+                return;
+            }
+
+            capturing = false;
+            hotkey.Set(hotkeyBackup);
+            hotkey.selectAll = false;
+            error.clear();
+        }
+
         if (In(closeRect, x, y) || In(cancelRect, x, y)) { Close(); return; }
         if (In(saveRect, x, y)) { Apply(); return; }
         if (In(openRect, x, y))
@@ -5350,9 +5565,20 @@ struct SettingsOverlay : Overlay
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
         if (In(winKeyRowRect, x, y)) { winKey = !winKey; Paint(); return; }
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < 6; ++i)
         {
             if (!In(posRects[i], x, y)) continue;
+
+            if (i == 5)
+            {
+                app.positioning = true;
+                Close();
+                ShowLauncher();
+                ForceForegroundWindow(app.hwnd);
+                Render();
+                return;
+            }
+
             static const wchar_t* values[5] = { L"center", L"top", L"bottom", L"left", L"right" };
             position = values[i];
             Paint();
@@ -5385,37 +5611,111 @@ struct SettingsOverlay : Overlay
         if (In(hotkeyRect, x, y))
         {
             hotkeyFocused = true;
+            capturing = true;
+            hotkeyBackup = hotkey.text;
+            hotkey.text.clear();
+            hotkey.caret = 0;
+            hotkey.selectAll = false;
+            error.clear();
             Paint();
             return;
         }
     }
 
-    void OnKey(WPARAM vk) override
+    void CaptureKey(UINT vk)
     {
-        if (!hotkeyFocused) return;
         switch (vk)
         {
-        case VK_BACK: hotkey.Backspace(); break;
-        case VK_DELETE: hotkey.DeleteForward(); break;
-        case VK_LEFT: hotkey.Left(); break;
-        case VK_RIGHT: hotkey.Right(); break;
-        case VK_HOME: hotkey.caret = 0; hotkey.selectAll = false; break;
-        case VK_END: hotkey.caret = (int)hotkey.text.size(); hotkey.selectAll = false; break;
-        case VK_RETURN: Apply(); return;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_LWIN: case VK_RWIN:
+            return;
         }
-        caretOn = true;
+
+        auto down = [](int key)
+        {
+            return (GetKeyState(key) & 0x8000) != 0 || (GetAsyncKeyState(key) & 0x8000) != 0;
+        };
+
+        UINT mods = 0;
+        if (down(VK_CONTROL)) mods |= MOD_CONTROL;
+        if (down(VK_MENU)) mods |= MOD_ALT;
+        if (down(VK_SHIFT)) mods |= MOD_SHIFT;
+        if (down(VK_LWIN) || down(VK_RWIN)) mods |= MOD_WIN;
+
+        std::wstring token;
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+            token.assign(1, (wchar_t)vk);
+        else if (vk == VK_SPACE) token = L"Space";
+        else if (vk == VK_TAB) token = L"Tab";
+        else if (vk == VK_OEM_3) token = L"`";
+        else if (vk >= VK_F1 && vk <= VK_F24)
+        {
+            wchar_t name[8]{};
+            swprintf_s(name, L"F%d", (int)(vk - VK_F1 + 1));
+            token = name;
+        }
+
+        if (token.empty())
+            return;
+
+        if (mods == 0 && !(vk >= VK_F1 && vk <= VK_F24))
+        {
+            error = L"Добавьте модификатор: Ctrl, Alt, Shift или Win.";
+            int oldH = height;
+            Build();
+            if (height != oldH)
+                ResizeSurface(width, height);
+            Paint();
+            return;
+        }
+
+        std::wstring text;
+        if (mods & MOD_CONTROL) text += L"Ctrl+";
+        if (mods & MOD_ALT) text += L"Alt+";
+        if (mods & MOD_SHIFT) text += L"Shift+";
+        if (mods & MOD_WIN) text += L"Win+";
+        text += token;
+
+        hotkey.Set(text);
+        hotkey.selectAll = false;
+        capturing = false;
+        error.clear();
+
+        int oldH = height;
+        Build();
+        if (height != oldH)
+            ResizeSurface(width, height);
         Paint();
     }
 
-    void OnChar(wchar_t ch) override
+    bool OnEscape() override
     {
-        if (!hotkeyFocused) return;
-        if (ch >= 32 && ch != 127)
+        if (!capturing)
+            return false;
+
+        capturing = false;
+        hotkey.Set(hotkeyBackup);
+        hotkey.selectAll = false;
+        error.clear();
+        Paint();
+        return true;
+    }
+
+    void OnKey(WPARAM vk) override
+    {
+        if (capturing)
         {
-            hotkey.Insert(ch);
-            caretOn = true;
-            Paint();
+            CaptureKey((UINT)vk);
+            return;
         }
+        if (vk == VK_RETURN)
+            Apply();
+    }
+
+    void OnChar(wchar_t) override
+    {
     }
 
     void ShowError(const std::wstring& text)
@@ -6673,6 +6973,12 @@ static void ShowLauncher()
 
 static void HideLauncher()
 {
+    if (app.positioning)
+    {
+        app.positioning = false;
+        CenterOnCursorMonitor();
+    }
+
     if (app.pressIndex >= 0)
         ReleaseCapture();
     if (app.hwnd) KillTimer(app.hwnd, TIMER_DRAG);
@@ -6692,6 +6998,35 @@ static void HideLauncher()
     ShowWindow(app.hwnd, SW_HIDE);
     ClearSelection();
     app.query.clear();
+}
+
+static void ConfirmCustomPosition()
+{
+    RECT wr{};
+    GetWindowRect(app.hwnd, &wr);
+
+    POINT center{ (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
+    HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+
+    int spanX = std::max(1, (int)(mi.rcWork.right - mi.rcWork.left) - app.width);
+    int spanY = std::max(1, (int)(mi.rcWork.bottom - mi.rcWork.top) - app.height);
+
+    app.config.customX = std::clamp((double)(wr.left - mi.rcWork.left) / spanX, 0.0, 1.0);
+    app.config.customY = std::clamp((double)(wr.top - mi.rcWork.top) / spanY, 0.0, 1.0);
+    app.config.position = L"custom";
+    app.positioning = false;
+    SaveConfig(app.config);
+    Render();
+}
+
+static void CancelCustomPosition()
+{
+    app.positioning = false;
+    CenterOnCursorMonitor();
+    Render();
 }
 
 static void AddPathFromDrop(const std::wstring& path, POINT client)
@@ -7032,7 +7367,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_overlayOpen) return 0;
         int count = (int)app.visible.size();
         int columns = app.layout.columns;
-        if (app.searchMode)
+        if (app.searchMode && !HasCustomGrid())
             columns = std::max(1, (int)((app.width - 96 * app.scale) / (TileWidthDip() * app.scale)));
         int rows = columns > 0 ? (count + columns - 1) / columns : 0;
         if (rows > app.visibleRows)
@@ -7275,6 +7610,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN:
     {
+        if (app.positioning)
+        {
+            if (wParam == VK_RETURN)
+                ConfirmCustomPosition();
+            else if (wParam == VK_ESCAPE)
+                CancelCustomPosition();
+            return 0;
+        }
+
         if (g_overlayOpen) return 0;
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (wParam == VK_ESCAPE)
@@ -7357,7 +7701,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_NCHITTEST:
-        return HTCLIENT;
+        return app.positioning ? HTCAPTION : HTCLIENT;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
