@@ -340,6 +340,7 @@ struct Config
     bool startWithWindows = false;
     bool autoUpdate = true;
     bool winKey = false;
+    bool runAsAdmin = false;
     std::vector<Item> items;
 };
 
@@ -440,6 +441,8 @@ static Config ParseConfig(const std::wstring& text)
             cfg.autoUpdate = j["autoUpdate"].get<bool>();
         if (j.contains("winKey") && j["winKey"].is_boolean())
             cfg.winKey = j["winKey"].get<bool>();
+        if (j.contains("runAsAdmin") && j["runAsAdmin"].is_boolean())
+            cfg.runAsAdmin = j["runAsAdmin"].get<bool>();
         if (j.contains("items") && j["items"].is_array())
         {
             for (const auto& x : j["items"])
@@ -497,6 +500,7 @@ static void SaveConfig(const Config& cfg)
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
     j["winKey"] = cfg.winKey;
+    j["runAsAdmin"] = cfg.runAsAdmin;
     j["items"] = json::array();
     for (const auto& it : cfg.items)
         j["items"].push_back(SaveItem(it));
@@ -3618,12 +3622,14 @@ static void ReorderItem(Item* item, int delta)
 // ---------------------------------------------------------------------------
 // Тёмные всплывающие окна: меню, диалоги, настройки
 // ---------------------------------------------------------------------------
-static bool IsAutoStartEnabled();
 static void SetAutoStart(bool enabled);
+static bool IsProcessElevated();
+static void SyncAutostart();
 static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk);
 static bool TryRegisterHotkey(const std::wstring& text);
 static void InitHotkey();
 static void SetWinKeyHook(bool enabled);
+static void EnsureWinKeyHelper();
 static void ShowLauncher();
 static void OpenSettings();
 static void OpenAppearance();
@@ -4543,7 +4549,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.4";
+static const wchar_t* kAppVersion = L"1.1.5";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -5177,6 +5183,7 @@ struct SettingsOverlay : Overlay
     bool autostart = false;
     bool autoUpdate = true;
     bool winKey = false;
+    bool runAsAdmin = false;
     std::wstring position = L"center";
     bool hotkeyFocused = true;
     bool capturing = false;
@@ -5188,16 +5195,18 @@ struct SettingsOverlay : Overlay
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     RECT winKeyBoxRect{}, winKeyRowRect{};
+    RECT adminBoxRect{}, adminRowRect{};
     RECT posRects[6]{};
     RECT appearanceRect{};
     float contentX = 0, contentW = 0;
     float colW = 0, leftX = 0, rightX = 0, subtitleY = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
+    float adminY = 0, adminHintY = 0;
     float posLabelY = 0, posY = 0, appearanceLabelY = 0, appearanceY = 0;
     float importLabelY = 0, importHintY = 0;
     float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
-    int hintLines = 0, errorLines = 0, importHintLines = 0, updateStatusLines = 0;
+    int hintLines = 0, errorLines = 0, importHintLines = 0, updateStatusLines = 0, adminHintLines = 0;
 
     void Build()
     {
@@ -5218,8 +5227,10 @@ struct SettingsOverlay : Overlay
 
         std::wstring hint = L"Нажмите на поле и нажмите нужную комбинацию.";
         std::wstring importHint = L"Приложения из раздела «Закреплено».";
+        std::wstring adminHint = L"Служебный процесс с правами администратора; лаунчер и программы остаются обычными.";
         hintLines = (int)WrapText(hint, small, colW).size();
         importHintLines = (int)WrapText(importHint, small, colW).size();
+        adminHintLines = (int)WrapText(adminHint, small, colW - 28 * s).size();
         updateStatusLines = updateStatus.empty() ? 0 : (int)WrapText(updateStatus, small, colW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
@@ -5245,7 +5256,14 @@ struct SettingsOverlay : Overlay
         winKeyRowRect = { (LONG)leftX, (LONG)(winKeyY - 2 * s), (LONG)(leftX + colW),
                           (LONG)(winKeyY + 20 * s) };
 
-        posLabelY = winKeyY + 22 * s + 16 * s;
+        adminY = winKeyY + 22 * s + 10 * s;
+        adminBoxRect = { (LONG)leftX, (LONG)adminY, (LONG)(leftX + 18 * s),
+                         (LONG)(adminY + 18 * s) };
+        adminRowRect = { (LONG)leftX, (LONG)(adminY - 2 * s), (LONG)(leftX + colW),
+                         (LONG)(adminY + 20 * s) };
+        adminHintY = adminY + 22 * s + 2 * s;
+
+        posLabelY = adminHintY + adminHintLines * 16 * s + 14 * s;
         float posY1 = posLabelY + 18 * s + 8 * s;
         float btnGap = 6 * s;
         float w3 = (colW - btnGap * 2) / 3;
@@ -5388,6 +5406,29 @@ struct SettingsOverlay : Overlay
         DrawText(g, L"Перехватывать клавишу Win", inputFont,
                  RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, colW - 28 * s, 22 * s),
                  TextColor());
+
+        RectF adminBox((REAL)adminBoxRect.left, (REAL)adminBoxRect.top,
+                       (REAL)(adminBoxRect.right - adminBoxRect.left),
+                       (REAL)(adminBoxRect.bottom - adminBoxRect.top));
+        FillRounded(g, adminBox, 5 * s,
+                    runAsAdmin ? Color(46, 142, 160, 255) : Color(20, 255, 255, 255));
+        StrokeRounded(g, adminBox, 5 * s,
+                      runAsAdmin ? Accent() : Color(51, 255, 255, 255), 1.0f);
+        if (runAsAdmin)
+            DrawGlyph(g, L"\uE73E", closeGlyph,
+                      RectF(adminBox.X, adminBox.Y, adminBox.Width, adminBox.Height), Accent());
+        DrawText(g, L"Перехват Win в играх", inputFont,
+                 RectF(adminBox.GetRight() + 10 * s, adminY - 2 * s, colW - 28 * s, 22 * s),
+                 TextColor());
+
+        {
+            auto wrapped = WrapText(L"Служебный процесс с правами администратора; лаунчер и программы остаются обычными.",
+                                    hintFont, colW - 28 * s);
+            for (size_t i = 0; i < wrapped.size(); ++i)
+                DrawText(g, wrapped[i], hintFont,
+                         RectF(leftX + 28 * s, adminHintY + i * 16 * s, colW - 28 * s, 16 * s),
+                         Dim());
+        }
 
         DrawText(g, L"Положение окна", labelFont,
                  RectF(leftX, posLabelY, colW, 18 * s), TextColor());
@@ -5565,6 +5606,7 @@ struct SettingsOverlay : Overlay
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
         if (In(winKeyRowRect, x, y)) { winKey = !winKey; Paint(); return; }
+        if (In(adminRowRect, x, y)) { runAsAdmin = !runAsAdmin; Paint(); return; }
         for (int i = 0; i < 6; ++i)
         {
             if (!In(posRects[i], x, y)) continue;
@@ -5821,16 +5863,17 @@ struct SettingsOverlay : Overlay
         }
 
         app.activeHotkey = value;
-        SetAutoStart(autostart);
         app.config.hotkey = value;
         app.config.position = position;
         app.config.startWithWindows = autostart;
         app.config.autoUpdate = autoUpdate;
         app.config.winKey = winKey;
-        SetWinKeyHook(winKey);
+        app.config.runAsAdmin = runAsAdmin;
+        SyncAutostart();
         SaveConfig(app.config);
         CenterOnCursorMonitor();
         Close();
+        EnsureWinKeyHelper();
     }
 };
 
@@ -5842,6 +5885,7 @@ static void OpenSettings()
     dlg.autostart = app.config.startWithWindows;
     dlg.autoUpdate = app.config.autoUpdate;
     dlg.winKey = app.config.winKey;
+    dlg.runAsAdmin = app.config.runAsAdmin;
     dlg.position = app.config.position;
     dlg.updateStatus = L"Версия " + std::wstring(kAppVersion);
     dlg.Build();
@@ -6681,21 +6725,7 @@ static void ShowPowerMenu(POINT pt)
 // ---------------------------------------------------------------------------
 // Трей / автозапуск / горячая клавиша
 // ---------------------------------------------------------------------------
-static bool IsAutoStartEnabled()
-{
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_READ, &key) != ERROR_SUCCESS)
-        return false;
-    wchar_t buf[MAX_PATH]{};
-    DWORD size = sizeof(buf);
-    DWORD type = 0;
-    bool ok = RegQueryValueExW(key, L"FolderLauncher", nullptr, &type, (LPBYTE)buf, &size) == ERROR_SUCCESS;
-    RegCloseKey(key);
-    return ok;
-}
-
-static void SetAutoStart(bool enabled)
+static void SetRunValue(bool enabled)
 {
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
@@ -6712,7 +6742,163 @@ static void SetAutoStart(bool enabled)
         RegDeleteValueW(key, L"FolderLauncher");
     }
     RegCloseKey(key);
+}
+
+static bool IsProcessElevated()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION info{};
+    DWORD size = 0;
+    bool elevated = GetTokenInformation(token, TokenElevation, &info, sizeof(info), &size) &&
+                    info.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+
+static bool HasCommandArg(const wchar_t* arg)
+{
+    return wcsstr(GetCommandLineW(), arg) != nullptr;
+}
+
+static bool RelaunchWinKeyHelper(bool installTask)
+{
+    std::wstring args = installTask ? L"--winkey-helper --install-task" : L"--winkey-helper";
+    HINSTANCE r = ShellExecuteW(nullptr, L"runas", ExePath().c_str(), args.c_str(),
+                                nullptr, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32;
+}
+
+static int RunHidden(const std::wstring& cmdLine)
+{
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring buffer = cmdLine;
+    if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return -1;
+
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+static std::wstring CurrentUserSamName()
+{
+    wchar_t name[256]{};
+    ULONG size = 256;
+    HMODULE secur32 = LoadLibraryW(L"secur32.dll");
+    if (secur32)
+    {
+        typedef BOOLEAN(WINAPI *GetUserNameExFn)(int, LPWSTR, PULONG);
+        auto fn = (GetUserNameExFn)GetProcAddress(secur32, "GetUserNameExW");
+        bool ok = fn && fn(2 /* NameSamCompatible */, name, &size);
+        FreeLibrary(secur32);
+        if (ok)
+            return name;
+    }
+
+    wchar_t user[256]{}, computer[256]{};
+    DWORD u = 256, c = 256;
+    GetUserNameW(user, &u);
+    GetComputerNameW(computer, &c);
+    return std::wstring(computer) + L"\\" + user;
+}
+
+static std::wstring XmlEscape(const std::wstring& text)
+{
+    std::wstring out;
+    for (wchar_t c : text)
+    {
+        switch (c)
+        {
+        case L'&': out += L"&amp;"; break;
+        case L'<': out += L"&lt;"; break;
+        case L'>': out += L"&gt;"; break;
+        case L'"': out += L"&quot;"; break;
+        case L'\'': out += L"&apos;"; break;
+        default: out += c;
+        }
+    }
+    return out;
+}
+
+static const wchar_t* kWinKeyTaskName = L"FolderLauncher WinKey";
+
+static bool CreateWinKeyHelperTask()
+{
+    if (!IsProcessElevated())
+        return false;
+
+    std::wstring user = XmlEscape(CurrentUserSamName());
+    std::wstring exe = XmlEscape(ExePath());
+
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        L"  <RegistrationInfo><Description>FolderLauncher: перехват Win в играх</Description></RegistrationInfo>\n"
+        L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + L"</UserId></LogonTrigger></Triggers>\n"
+        L"  <Principals><Principal id=\"Author\"><UserId>" + user + L"</UserId>"
+        L"<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
+        L"  <Settings>\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        L"    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        L"    <Enabled>true</Enabled>\n"
+        L"    <Hidden>false</Hidden>\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        L"    <WakeToRun>false</WakeToRun>\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        L"    <Priority>7</Priority>\n"
+        L"  </Settings>\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>" + exe +
+        L"</Command><Arguments>--winkey-helper</Arguments></Exec></Actions>\n"
+        L"</Task>\n";
+
+    std::wstring path = Join(TempDirectory(), L"FolderLauncher-winkey-task.xml");
+    FILE* file = _wfopen(path.c_str(), L"wb");
+    if (!file)
+        return false;
+    const wchar_t bom = 0xFEFF;
+    fwrite(&bom, sizeof(bom), 1, file);
+    fwrite(xml.data(), sizeof(wchar_t), xml.size(), file);
+    fclose(file);
+
+    int code = RunHidden(L"schtasks.exe /Create /TN \"" + std::wstring(kWinKeyTaskName) +
+                         L"\" /XML \"" + path + L"\" /F");
+    DeleteFileW(path.c_str());
+
+    // Задача старого формата больше не нужна.
+    RunHidden(L"schtasks.exe /Delete /TN \"FolderLauncher\" /F");
+    return code == 0;
+}
+
+static bool RunWinKeyHelperTask()
+{
+    return RunHidden(L"schtasks.exe /Run /TN \"" + std::wstring(kWinKeyTaskName) + L"\"") == 0;
+}
+
+static void SyncAutostart()
+{
+    SetRunValue(app.config.startWithWindows);
+}
+
+static void SetAutoStart(bool enabled)
+{
     app.config.startWithWindows = enabled;
+    SyncAutostart();
     SaveConfig(app.config);
 }
 
@@ -6726,10 +6912,8 @@ static void MigrateAutostart()
     RegDeleteValueW(key, L"FolderLauncher2");
     RegCloseKey(key);
 
-    // Перезаписываем путь к exe, если автозапуск уже был включён
-    // (после переноса проекта путь к исполняемому файлу изменился).
-    if (IsAutoStartEnabled())
-        SetAutoStart(true);
+    SyncAutostart();
+    SaveConfig(app.config);
 }
 
 static void InitTray()
@@ -6762,7 +6946,7 @@ static void ShowTrayMenu(POINT pt)
     AppendMenuW(menu, MF_STRING, 1, L"Открыть");
     AppendMenuW(menu, MF_STRING, 2, L"Настройки");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0), 3, L"Запускать с Windows");
+    AppendMenuW(menu, MF_STRING | (app.config.startWithWindows ? MF_CHECKED : 0), 3, L"Запускать с Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 4, L"Выход");
 
@@ -6774,7 +6958,7 @@ static void ShowTrayMenu(POINT pt)
 
     if (cmd == 1) ShowWindow(app.hwnd, SW_SHOW), SetForegroundWindow(app.hwnd), Render();
     else if (cmd == 2) OpenSettings();
-    else if (cmd == 3) SetAutoStart(!IsAutoStartEnabled());
+    else if (cmd == 3) SetAutoStart(!app.config.startWithWindows);
     else if (cmd == 4) PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
 }
 
@@ -6854,6 +7038,20 @@ static bool g_winDown = false;
 static bool g_winCombo = false;
 static DWORD g_winKeyVk = VK_LWIN;
 
+static bool g_helperMode = false;
+static HANDLE g_winKeyWanted = nullptr;
+static const wchar_t* kWinKeyEventName = L"Local\\FolderLauncher.WinKeyEnabled";
+static const wchar_t* kWinKeyHelperMutex = L"Local\\FolderLauncher.WinKeyHelper";
+
+static void ForwardWinKey()
+{
+    HWND target = app.hwnd;
+    if (!target)
+        target = FindWindowW(kClassName, nullptr);
+    if (target)
+        PostMessageW(target, WM_APP_WINKEY, 0, 0);
+}
+
 static LRESULT CALLBACK WinKeyProc(int code, WPARAM wParam, LPARAM lParam)
 {
     if (code == HC_ACTION)
@@ -6888,8 +7086,7 @@ static LRESULT CALLBACK WinKeyProc(int code, WPARAM wParam, LPARAM lParam)
                 if (combo)
                     return CallNextHookEx(g_winHook, code, wParam, lParam);
 
-                if (app.hwnd)
-                    PostMessageW(app.hwnd, WM_APP_WINKEY, 0, 0);
+                ForwardWinKey();
                 return 1;
             }
 
@@ -6914,13 +7111,57 @@ static DWORD WINAPI WinKeyThread(LPVOID)
     if (!g_winHook)
         return 0;
 
+    HANDLE wanted = nullptr;
+    if (g_helperMode)
+    {
+        for (int i = 0; i < 150 && !wanted; ++i)
+        {
+            wanted = OpenEventW(SYNCHRONIZE, FALSE, kWinKeyEventName);
+            if (!wanted)
+                Sleep(100);
+        }
+        if (!wanted)
+        {
+            UnhookWindowsHookEx(g_winHook);
+            g_winHook = nullptr;
+            return 0;
+        }
+        SetTimer(nullptr, 0, 1000, nullptr);
+    }
+
+    bool everSeen = false;
+    int missing = 0;
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
+        if (g_helperMode && msg.message == WM_TIMER)
+        {
+            bool enabled = WaitForSingleObject(wanted, 0) == WAIT_OBJECT_0;
+            bool hasMain = FindWindowW(kClassName, nullptr) != nullptr;
+            if (hasMain)
+                everSeen = true;
+
+            if (!enabled || (everSeen && !hasMain))
+            {
+                if (++missing >= 2)
+                {
+                    PostQuitMessage(0);
+                    continue;
+                }
+            }
+            else
+            {
+                missing = 0;
+            }
+            continue;
+        }
+
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if (wanted)
+        CloseHandle(wanted);
     UnhookWindowsHookEx(g_winHook);
     g_winHook = nullptr;
     return 0;
@@ -6949,6 +7190,76 @@ static void SetWinKeyHook(bool enabled)
         g_winDown = false;
         g_winCombo = false;
     }
+}
+
+static int RunWinKeyHelper()
+{
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kWinKeyHelperMutex);
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    if (HasCommandArg(L"--install-task"))
+        CreateWinKeyHelperTask();
+
+    g_helperMode = true;
+    SetWinKeyHook(true);
+    if (g_winHookThread)
+        WaitForSingleObject(g_winHookThread, INFINITE);
+
+    if (mutex)
+        CloseHandle(mutex);
+    return 0;
+}
+
+static void SetWinKeyWanted(bool wanted)
+{
+    if (wanted)
+    {
+        if (!g_winKeyWanted)
+            g_winKeyWanted = CreateEventW(nullptr, TRUE, TRUE, kWinKeyEventName);
+        else
+            SetEvent(g_winKeyWanted);
+    }
+    else if (g_winKeyWanted)
+    {
+        ResetEvent(g_winKeyWanted);
+    }
+}
+
+static bool WinKeyHelperRunning()
+{
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, kWinKeyHelperMutex);
+    bool running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (mutex)
+        CloseHandle(mutex);
+    return running;
+}
+
+// Хук в самом лаунчере видит клавиши, пока в фокусе окна того же уровня прав.
+// Для игр от администратора держим отдельный процесс-помощник с правами
+// администратора: он ловит Win и пересылает нажатие в обычный лаунчер.
+static void EnsureWinKeyHelper()
+{
+    bool useHelper = app.config.winKey && app.config.runAsAdmin;
+    SetWinKeyWanted(useHelper);
+
+    if (!useHelper)
+    {
+        SetWinKeyHook(app.config.winKey);
+        return;
+    }
+
+    SetWinKeyHook(false);
+    if (WinKeyHelperRunning())
+        return;
+
+    if (RunWinKeyHelperTask())
+        return;
+
+    RelaunchWinKeyHelper(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -7711,6 +8022,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     SetProcessDPIAware();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+    // Служебный процесс: только низкоуровневый хук Win, без окна и трея.
+    if (HasCommandArg(L"--winkey-helper"))
+        return RunWinKeyHelper();
+
+    app.config = LoadConfig();
+
     // Один экземпляр
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FolderLauncher.SingleInstance");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
@@ -7726,7 +8043,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     GdiplusStartup(&gdiToken, &gdiInput, nullptr);
 
     app.instance = instance;
-    app.config = LoadConfig();
     PreparePinnedIcons();
 
     WNDCLASSEXW wc{};
@@ -7755,7 +8071,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     InitTray();
     InitHotkey();
-    SetWinKeyHook(app.config.winKey);
+    EnsureWinKeyHelper();
     MigrateAutostart();
     ShowLauncher();
     StartAutoUpdateCheck();
