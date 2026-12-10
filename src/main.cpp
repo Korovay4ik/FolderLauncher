@@ -4543,7 +4543,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.3";
+static const wchar_t* kAppVersion = L"1.1.4";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
