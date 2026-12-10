@@ -340,7 +340,6 @@ struct Config
     bool startWithWindows = false;
     bool autoUpdate = true;
     bool winKey = false;
-    bool runAsAdmin = false;
     std::vector<Item> items;
 };
 
@@ -441,8 +440,6 @@ static Config ParseConfig(const std::wstring& text)
             cfg.autoUpdate = j["autoUpdate"].get<bool>();
         if (j.contains("winKey") && j["winKey"].is_boolean())
             cfg.winKey = j["winKey"].get<bool>();
-        if (j.contains("runAsAdmin") && j["runAsAdmin"].is_boolean())
-            cfg.runAsAdmin = j["runAsAdmin"].get<bool>();
         if (j.contains("items") && j["items"].is_array())
         {
             for (const auto& x : j["items"])
@@ -500,7 +497,6 @@ static void SaveConfig(const Config& cfg)
     j["startWithWindows"] = cfg.startWithWindows;
     j["autoUpdate"] = cfg.autoUpdate;
     j["winKey"] = cfg.winKey;
-    j["runAsAdmin"] = cfg.runAsAdmin;
     j["items"] = json::array();
     for (const auto& it : cfg.items)
         j["items"].push_back(SaveItem(it));
@@ -4549,7 +4545,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.5";
+static const wchar_t* kAppVersion = L"1.1.6";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -5183,7 +5179,6 @@ struct SettingsOverlay : Overlay
     bool autostart = false;
     bool autoUpdate = true;
     bool winKey = false;
-    bool runAsAdmin = false;
     std::wstring position = L"center";
     bool hotkeyFocused = true;
     bool capturing = false;
@@ -5195,18 +5190,16 @@ struct SettingsOverlay : Overlay
     RECT saveRect{}, cancelRect{}, closeRect{}, importRect{};
     RECT updateBoxRect{}, updateRowRect{}, checkUpdateRect{};
     RECT winKeyBoxRect{}, winKeyRowRect{};
-    RECT adminBoxRect{}, adminRowRect{};
     RECT posRects[6]{};
     RECT appearanceRect{};
     float contentX = 0, contentW = 0;
     float colW = 0, leftX = 0, rightX = 0, subtitleY = 0;
     float titleY = 0, hotkeyLabelY = 0, hintY = 0, checkY = 0, winKeyY = 0;
-    float adminY = 0, adminHintY = 0;
     float posLabelY = 0, posY = 0, appearanceLabelY = 0, appearanceY = 0;
     float importLabelY = 0, importHintY = 0;
     float updateLabelY = 0, updateCheckY = 0, updateButtonY = 0, updateStatusY = 0;
     float configLabelY = 0, pathY = 0, errorY = 0, footerY = 0;
-    int hintLines = 0, errorLines = 0, importHintLines = 0, updateStatusLines = 0, adminHintLines = 0;
+    int hintLines = 0, errorLines = 0, importHintLines = 0, updateStatusLines = 0;
 
     void Build()
     {
@@ -5227,10 +5220,8 @@ struct SettingsOverlay : Overlay
 
         std::wstring hint = L"Нажмите на поле и нажмите нужную комбинацию.";
         std::wstring importHint = L"Приложения из раздела «Закреплено».";
-        std::wstring adminHint = L"Служебный процесс с правами администратора; лаунчер и программы остаются обычными.";
         hintLines = (int)WrapText(hint, small, colW).size();
         importHintLines = (int)WrapText(importHint, small, colW).size();
-        adminHintLines = (int)WrapText(adminHint, small, colW - 28 * s).size();
         updateStatusLines = updateStatus.empty() ? 0 : (int)WrapText(updateStatus, small, colW).size();
         errorLines = error.empty() ? 0 : (int)WrapText(error, errFont, contentW).size();
 
@@ -5256,14 +5247,7 @@ struct SettingsOverlay : Overlay
         winKeyRowRect = { (LONG)leftX, (LONG)(winKeyY - 2 * s), (LONG)(leftX + colW),
                           (LONG)(winKeyY + 20 * s) };
 
-        adminY = winKeyY + 22 * s + 10 * s;
-        adminBoxRect = { (LONG)leftX, (LONG)adminY, (LONG)(leftX + 18 * s),
-                         (LONG)(adminY + 18 * s) };
-        adminRowRect = { (LONG)leftX, (LONG)(adminY - 2 * s), (LONG)(leftX + colW),
-                         (LONG)(adminY + 20 * s) };
-        adminHintY = adminY + 22 * s + 2 * s;
-
-        posLabelY = adminHintY + adminHintLines * 16 * s + 14 * s;
+        posLabelY = winKeyY + 22 * s + 16 * s;
         float posY1 = posLabelY + 18 * s + 8 * s;
         float btnGap = 6 * s;
         float w3 = (colW - btnGap * 2) / 3;
@@ -5406,29 +5390,6 @@ struct SettingsOverlay : Overlay
         DrawText(g, L"Перехватывать клавишу Win", inputFont,
                  RectF(winBox.GetRight() + 10 * s, winKeyY - 2 * s, colW - 28 * s, 22 * s),
                  TextColor());
-
-        RectF adminBox((REAL)adminBoxRect.left, (REAL)adminBoxRect.top,
-                       (REAL)(adminBoxRect.right - adminBoxRect.left),
-                       (REAL)(adminBoxRect.bottom - adminBoxRect.top));
-        FillRounded(g, adminBox, 5 * s,
-                    runAsAdmin ? Color(46, 142, 160, 255) : Color(20, 255, 255, 255));
-        StrokeRounded(g, adminBox, 5 * s,
-                      runAsAdmin ? Accent() : Color(51, 255, 255, 255), 1.0f);
-        if (runAsAdmin)
-            DrawGlyph(g, L"\uE73E", closeGlyph,
-                      RectF(adminBox.X, adminBox.Y, adminBox.Width, adminBox.Height), Accent());
-        DrawText(g, L"Перехват Win в играх", inputFont,
-                 RectF(adminBox.GetRight() + 10 * s, adminY - 2 * s, colW - 28 * s, 22 * s),
-                 TextColor());
-
-        {
-            auto wrapped = WrapText(L"Служебный процесс с правами администратора; лаунчер и программы остаются обычными.",
-                                    hintFont, colW - 28 * s);
-            for (size_t i = 0; i < wrapped.size(); ++i)
-                DrawText(g, wrapped[i], hintFont,
-                         RectF(leftX + 28 * s, adminHintY + i * 16 * s, colW - 28 * s, 16 * s),
-                         Dim());
-        }
 
         DrawText(g, L"Положение окна", labelFont,
                  RectF(leftX, posLabelY, colW, 18 * s), TextColor());
@@ -5606,7 +5567,6 @@ struct SettingsOverlay : Overlay
         }
         if (In(checkRowRect, x, y)) { autostart = !autostart; Paint(); return; }
         if (In(winKeyRowRect, x, y)) { winKey = !winKey; Paint(); return; }
-        if (In(adminRowRect, x, y)) { runAsAdmin = !runAsAdmin; Paint(); return; }
         for (int i = 0; i < 6; ++i)
         {
             if (!In(posRects[i], x, y)) continue;
@@ -5868,7 +5828,6 @@ struct SettingsOverlay : Overlay
         app.config.startWithWindows = autostart;
         app.config.autoUpdate = autoUpdate;
         app.config.winKey = winKey;
-        app.config.runAsAdmin = runAsAdmin;
         SyncAutostart();
         SaveConfig(app.config);
         CenterOnCursorMonitor();
@@ -5885,7 +5844,6 @@ static void OpenSettings()
     dlg.autostart = app.config.startWithWindows;
     dlg.autoUpdate = app.config.autoUpdate;
     dlg.winKey = app.config.winKey;
-    dlg.runAsAdmin = app.config.runAsAdmin;
     dlg.position = app.config.position;
     dlg.updateStatus = L"Версия " + std::wstring(kAppVersion);
     dlg.Build();
@@ -7243,23 +7201,22 @@ static bool WinKeyHelperRunning()
 // администратора: он ловит Win и пересылает нажатие в обычный лаунчер.
 static void EnsureWinKeyHelper()
 {
-    bool useHelper = app.config.winKey && app.config.runAsAdmin;
-    SetWinKeyWanted(useHelper);
-
-    if (!useHelper)
-    {
-        SetWinKeyHook(app.config.winKey);
-        return;
-    }
+    bool enabled = app.config.winKey;
+    SetWinKeyWanted(enabled);
 
     SetWinKeyHook(false);
+    if (!enabled)
+        return;
+
     if (WinKeyHelperRunning())
         return;
-
     if (RunWinKeyHelperTask())
         return;
+    if (RelaunchWinKeyHelper(true))
+        return;
 
-    RelaunchWinKeyHelper(true);
+    // Помощник не запустился (например, отказ UAC) — остаёмся на обычном хуке.
+    SetWinKeyHook(true);
 }
 
 // ---------------------------------------------------------------------------
