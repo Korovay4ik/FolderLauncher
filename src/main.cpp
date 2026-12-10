@@ -4398,7 +4398,7 @@ static bool DarkPrompt(const std::wstring& title, const std::wstring& message,
 // ---------------------------------------------------------------------------
 // Обновления с GitHub
 // ---------------------------------------------------------------------------
-static const wchar_t* kAppVersion = L"1.1.2";
+static const wchar_t* kAppVersion = L"1.1.3";
 static const wchar_t* kLatestReleaseApi =
     L"https://api.github.com/repos/Korovay4ik/FolderLauncher/releases/latest";
 
@@ -4671,18 +4671,20 @@ struct AppearanceOverlay : Overlay
     int iconSize = 62;
     int tileWidth = 126;
     int tileHeight = 124;
+    bool saved = false;
 
     RECT minusRects[3]{};
     RECT plusRects[3]{};
-    RECT resetRect{}, cancelRect{}, doneRect{};
+    RECT resetRect{}, cancelRect{}, doneRect{}, previewRect{};
     float contentX = 0, contentW = 0;
-    float titleY = 0, subtitleY = 0, rowY[3]{}, hintY = 0, footerY = 0;
+    float titleY = 0, subtitleY = 0, previewY = 0, previewH = 0;
+    float rowY[3]{}, hintY = 0, footerY = 0;
     int hintLines = 0;
 
     void Build()
     {
         float s = app.scale;
-        int W = (int)std::lround(480 * s);
+        int W = (int)std::lround(520 * s);
         contentX = 46 * s;
         contentW = W - contentX * 2;
 
@@ -4695,7 +4697,12 @@ struct AppearanceOverlay : Overlay
         titleY = outer + innerTop;
         subtitleY = titleY + 26 * s + 2 * s;
 
-        float y = subtitleY + 18 * s + 20 * s;
+        previewY = subtitleY + 18 * s + 14 * s;
+        previewH = std::max(96 * s, TileHeightDip() * s + 10 * s);
+        previewRect = { (LONG)contentX, (LONG)previewY, (LONG)(contentX + contentW),
+                        (LONG)(previewY + previewH) };
+
+        float y = previewY + previewH + 14 * s;
         for (int i = 0; i < 3; ++i)
         {
             rowY[i] = y;
@@ -4761,6 +4768,77 @@ struct AppearanceOverlay : Overlay
                  TextColor(), StringAlignmentCenter);
     }
 
+    void DrawPreview(Graphics& g)
+    {
+        float s = app.scale;
+        RectF box((REAL)previewRect.left, (REAL)previewRect.top,
+                  (REAL)(previewRect.right - previewRect.left),
+                  (REAL)(previewRect.bottom - previewRect.top));
+        FillRounded(g, box, 12 * s, Color(10, 255, 255, 255));
+        StrokeRounded(g, box, 12 * s, Color(30, 255, 255, 255), 1.0f);
+
+        float tw = std::max(40, tileWidth) * s;
+        float th = std::max(40, tileHeight) * s;
+        float gap = 10 * s;
+
+        int shown = (2 * tw + gap <= box.Width - 16 * s) ? 2 : 1;
+        std::vector<Item*> sample;
+        for (size_t i = 0; i < app.visible.size() && (int)sample.size() < shown; ++i)
+            sample.push_back(app.visible[i]);
+        while ((int)sample.size() < shown)
+            sample.push_back(nullptr);
+
+        float totalW = shown * tw + (shown - 1) * gap;
+        float x = box.X + (box.Width - totalW) / 2;
+        float y = box.Y + (box.Height - th) / 2;
+
+        FontFamily family(L"Segoe UI Variable Text");
+        Font label(&family, 12.5f * s, FontStyleRegular, UnitPixel);
+
+        for (int i = 0; i < shown; ++i)
+        {
+            RectF tile(x + i * (tw + gap), y, tw, th);
+            FillRounded(g, tile, 14 * s, Color(24, 255, 255, 255));
+
+            float isz = iconSize * s;
+            RectF icon(tile.X + (tw - isz) / 2, tile.Y + 10 * s, isz, isz);
+
+            std::shared_ptr<Bitmap> bmp;
+            std::wstring name;
+            if (sample[i])
+            {
+                if (!sample[i]->icon)
+                    sample[i]->icon = GetIconFor(*sample[i]);
+                bmp = sample[i]->icon;
+                name = sample[i]->name;
+            }
+
+            if (bmp)
+                g.DrawImage(bmp.get(), RectF(icon.X + 2 * s, icon.Y + 2 * s,
+                                             icon.Width - 4 * s, icon.Height - 4 * s),
+                            0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(), UnitPixel);
+            else
+                FillRounded(g, icon, 12 * s, Color(60, 142, 160, 255));
+
+            if (!name.empty())
+                DrawText(g, name, label,
+                         RectF(tile.X + 2 * s, tile.Y + 10 * s + isz + 4 * s, tw - 4 * s, 18 * s),
+                         TextColor(), StringAlignmentCenter);
+        }
+    }
+
+    void ApplyLive()
+    {
+        app.config.iconSize = iconSize;
+        app.config.tileWidth = tileWidth;
+        app.config.tileHeight = tileHeight;
+
+        int count = (int)app.visible.size();
+        if (count <= 0) count = (int)app.config.items.size();
+        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode);
+        Render();
+    }
+
     void Draw(Graphics& g) override
     {
         float s = app.scale;
@@ -4776,6 +4854,8 @@ struct AppearanceOverlay : Overlay
         DrawText(g, L"Оформление", title, RectF(contentX, titleY, contentW, 26 * s), TextColor());
         DrawText(g, L"Размеры иконок и плиток", subtitle,
                  RectF(contentX, subtitleY, contentW, 18 * s), Muted());
+
+        DrawPreview(g);
 
         DrawStepper(g, 0, L"Размер иконок", iconSize, true);
         DrawStepper(g, 1, L"Ширина плитки", tileWidth, true);
@@ -4844,17 +4924,15 @@ struct AppearanceOverlay : Overlay
             iconSize = 62;
             tileWidth = 126;
             tileHeight = 124;
+            ApplyLive();
             Paint();
             return;
         }
         if (In(cancelRect, x, y)) { Close(); return; }
         if (In(doneRect, x, y))
         {
-            app.config.iconSize = iconSize;
-            app.config.tileWidth = tileWidth;
-            app.config.tileHeight = tileHeight;
+            saved = true;
             SaveConfig(app.config);
-            RefreshState();
             Close();
         }
     }
@@ -4875,12 +4953,18 @@ struct AppearanceOverlay : Overlay
         {
             tileHeight = std::clamp(tileHeight + delta * 6, std::max(96, iconSize + 44), 200);
         }
+
+        ApplyLive();
         Paint();
     }
 };
 
 static void OpenAppearance()
 {
+    int oldIcon = app.config.iconSize;
+    int oldTileWidth = app.config.tileWidth;
+    int oldTileHeight = app.config.tileHeight;
+
     AppearanceOverlay dlg;
     dlg.iconSize = IconSizeDip();
     dlg.tileWidth = TileWidthDip();
@@ -4893,10 +4977,20 @@ static void OpenAppearance()
     int y = orc.top + ((orc.bottom - orc.top) - dlg.height) / 2;
     ClampToWorkArea(x, y, dlg.width, dlg.height);
 
-    if (!dlg.Create(dlg.width, dlg.height, x, y))
-        return;
+    if (dlg.Create(dlg.width, dlg.height, x, y))
+        dlg.ShowModal();
 
-    dlg.ShowModal();
+    if (!dlg.saved)
+    {
+        app.config.iconSize = oldIcon;
+        app.config.tileWidth = oldTileWidth;
+        app.config.tileHeight = oldTileHeight;
+
+        int count = (int)app.visible.size();
+        if (count <= 0) count = (int)app.config.items.size();
+        ApplyLayout(count, app.currentFolder != nullptr && !app.searchMode);
+        Render();
+    }
 }
 
 struct SettingsOverlay : Overlay
